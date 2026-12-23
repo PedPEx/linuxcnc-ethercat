@@ -1,3 +1,113 @@
+linuxcnc-ethercat (1.49.0-1) unstable; urgency=low
+
+  * fix(cia402): reject stale homed status when entering homing mode and
+    acknowledge homing mode before starting. Document CSP PDO mapping.
+  * fix(build): remove hard-coded rpaths from installed binaries. Thanks
+    to NTULINUX.
+  * feat(drivers): add Beckhoff EM2042 16-channel digital output
+    terminal. Thanks to mintracer, including hardware testing.
+  * docs: add an orderly EtherCAT shutdown example using the standard
+    IgH ethercat tool to request PREOP before stopping realtime threads.
+
+ -- Luca Toniolo <toniolo.luca@gmail.com>  Tue, 17 Nov 2026 15:10:41 +0800
+
+linuxcnc-ethercat (1.48.0-1) unstable; urgency=low
+
+  * feat(mdp): add a generic ETG.5001 MDP modular coupler driver with
+    ESI-generated module tables for UTRIO UC20 and Inovance GL20.
+    Handles dynamic PDO layouts, digital/analog HAL pins, module ident
+    list configuration, and runtime re-initialization. Thanks to
+    griffin-sisk, including live GL20 hardware testing.
+  * feat(cia402): decode statusword bit 13 by operation mode and expose
+    stat-following-error (CSP) and stat-homing-error (homing). Fix
+    stat-homing so a homing error no longer reads as homing in progress.
+  * fix(ethercat): keep binaries built against our fork compatible with
+    vanilla libethercat. Resolve optional SII/re-init APIs at runtime
+    instead of requiring LIBETHERCAT_1.6.13 during ELF loading; vanilla
+    installs retain base driver operation and disable optional features.
+  * conf: the deprecated syncToRefClock master attribute stays
+    supported longer; removal moved to v1.50.0.
+
+ -- Luca Toniolo <toniolo.luca@gmail.com>  Thu, 29 Oct 2026 11:20:05 +0800
+
+linuxcnc-ethercat (1.47.0-1) unstable; urgency=low
+
+  * feat(cia402): ship the cia402 HAL component in the package, ported
+    to C from Dominik Braun's hal-cia402 (unmaintained since 2021). No
+    more halcompile --install of an external .comp; existing
+    "loadrt cia402" configs work unchanged. Two behavior fixes vs the
+    old component: the idle controlword is 0x0000 (disable voltage)
+    instead of 0x0004, which wedged some drives in ready-to-switch-on
+    with the power stage fed, and "setp cia402.N.csp-mode 0" now
+    actually selects cyclic velocity mode as documented. An unpackaged
+    halcompile-installed cia402.so is moved aside to
+    cia402.so.pre-debian-backup on package install. Hardware-tested on
+    LinuxCNC 2.10.0~pre2 by yurc and griffin-sisk.
+  * fix(cia402): keep position continuous across the 32-bit rollover
+    of 0x6064: pos-fb is built from the accumulated modular delta in a
+    64-bit counter and the target position is written modulo 2^32, so
+    the command wraps together with the drive. Thanks to yurc,
+    including the hardware test across the wrap.
+  * feat(leadshine): R2EC/R3EC modular coupler driver with <subModule>
+    XML support. Thanks to Abdullah.
+  * fix(leadshine): validate submodule config; harden init paths.
+  * fix(conf): require subModule id; reject duplicate ids and names.
+  * feat(main): runtime re-initialization of slaves that return to the
+    bus.
+  * conf: the deprecated syncToRefClock master attribute stays one
+    more cycle; removal moved to v1.48.0.
+
+ -- Luca Toniolo <toniolo.luca@gmail.com>  Tue, 06 Oct 2026 09:00:00 +0800
+
+linuxcnc-ethercat (1.46.0-1) unstable; urgency=low
+
+  * feat(main): schedule Sync Units on the DC grid and add
+    syncUnitPhase, so a unit's exchange keeps a fixed position
+    relative to its slaves' SYNC0 across restarts, and export
+    per-Sync Unit working counter and fresh pins. Thanks to
+    griffin-sisk.
+  * feat(main): run Sync Units with a divider of 2 or more from their
+    own HAL threads, phase-locked to the bus and its distributed
+    clocks through the per-thread RTAPI PLL. A bus can serve a fast
+    analog input while drives, motion and I/O run at slower rates,
+    without running the whole HAL at the fastest rate. New pins:
+    threaded, late-count, stale-count, phase-err, pll-out,
+    phase-locked, plus the phase-offset param. Thanks to
+    griffin-sisk.
+  * feat(drivers): add EL6001/EL6021 serial terminal driver with a
+    CUSE tty. Thanks to griffin-sisk for the hardware test fixes.
+  * fix(dout): register the invert param for packed channels. Thanks
+    to griffin-sisk.
+  * fix(main): accept sync0Cycle + sync1Cycle as a slave's Sync Unit
+    cycle, and don't allocate HAL pin memory for generic slaves
+    without pins; zero-size allocations are fatal on 2.10. Thanks to
+    griffin-sisk.
+  * fix(el1918_logic,el6900): size the FSoE HAL allocation as base +
+    n*entry.
+  * fix(ax5): guard scale_fb2 access when fb2 is disabled; an
+    AX5100/AX5200/AX5805 with fb2 off crashed at init on the getset
+    HAL flavor.
+  * docs: multi-rate setup guide (documentation/multi-rate.md) and
+    Sync Unit threading notes in distributed-clocks.md.
+
+ -- Luca Toniolo <toniolo.luca@gmail.com>  Sat, 03 Oct 2026 12:56:32 +0800
+
+linuxcnc-ethercat (1.45.0-1) unstable; urgency=low
+
+  * feat(hal): support LinuxCNC 2.10.0~pre2 (64-bit opaque HAL API).
+    Upstream's API break (tagged v2.10.0-pre2) removed the legacy
+    hal_*_t data typedefs, the legacy pin/param creators and the
+    uses_fp argument of hal_export_funct(). The compat shim now
+    reinstates the four typedefs locally on HAL_API_VERSION >= 1 and
+    routes function exports through a version-aware macro; 2.9 and
+    transitional-master builds are unaffected. The +getset flavor is
+    now built against the pinned v2.10.0-pre2 tag instead of tracking
+    linuxcnc master.
+  * feat(conf): deprecate syncToRefClock, removal slated for v1.46.0.
+  * docs: add halrun end-to-end walkthrough.
+
+ -- Luca Toniolo <toniolo.luca@gmail.com>  Tue, 29 Sep 2026 19:56:03 +0800
+
 linuxcnc-ethercat (1.44.0-1) unstable; urgency=low
 
   * fix(main): trip the M2R resync watchdog at half a period and remove

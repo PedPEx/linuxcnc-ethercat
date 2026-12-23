@@ -7,8 +7,19 @@ include Makefile.clean
 
 #CC=g++
 
-RTLDFLAGS += -Wl,-rpath,$(LIBDIR)
-RTEXTRA_LDFLAGS += -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -L$(LIBDIR) -llinuxcnchal -lethercat -lrt
+RTEXTRA_LDFLAGS += -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -L$(LIBDIR) -llinuxcnchal -lethercat -lrt -lpthread -ldl
+
+# optional CUSE support (exposes serial terminals like EL6001/EL6021 as
+# userspace character devices); enabled when libfuse3 >= 3.12 is available
+# (fuse_session_custom_io() does not exist in older releases, e.g. the
+# 3.10 in Debian bullseye)
+FUSE3_OK ?= $(shell pkg-config --atleast-version=3.12 fuse3 2>/dev/null && echo yes)
+ifeq ($(FUSE3_OK),yes)
+FUSE3_CFLAGS ?= $(shell pkg-config --cflags fuse3)
+FUSE3_LIBS ?= $(shell pkg-config --libs fuse3)
+EXTRA_CFLAGS += -DLCEC_HAVE_CUSE $(FUSE3_CFLAGS)
+RTEXTRA_LDFLAGS += $(FUSE3_LIBS)
+endif
 
 #EXTRA_CFLAGS += --std=c2x
 EXTRA_CFLAGS += -Wall # Increase debugging level
@@ -79,7 +90,7 @@ liblcecdevices.a: $(device-objs)
 install: install-user install-realtime
 	true  # override 'install' from $(MODINC)
 
-realtime: lcec.so
+realtime: lcec.so cia402.so
 user: lcec_conf lcec_devices lcec_configgen
 
 # Run all tests (auto-generated above from tests/test_*.c).
@@ -93,27 +104,38 @@ install-user: user
 
 install-realtime: realtime
 	mkdir -p $(DESTDIR)$(RTLIBDIR)/
-	cp lcec.so $(DESTDIR)$(RTLIBDIR)/
+	@if [ -f $(DESTDIR)$(RTLIBDIR)/cia402.so ] && ! cmp -s cia402.so $(DESTDIR)$(RTLIBDIR)/cia402.so; then \
+	  echo "WARNING: overwriting existing $(DESTDIR)$(RTLIBDIR)/cia402.so that differs from the packaged build."; \
+	  echo "  If this is a halcompile-installed copy of the old hal-cia402 component, back it up first."; \
+	fi
+	cp lcec.so cia402.so $(DESTDIR)$(RTLIBDIR)/
 
 lcec.so: lcec_main.o $(lcec-common-objs) liblcecdevices.a
 	$(ECHO) Linking $@
 	ld -d -r -o $@.tmp lcec_main.o $(lcec-common-objs)
 	objcopy -j .rtapi_export -O binary $@.tmp $@.sym
 	(echo '{ global : '; tr -s '\0' < $@.sym | xargs -r0 printf '%s;\n' | grep .; echo 'local : * ; };') > $@.ver
-#$(CC) -shared -Bsymbolic $(RTLDFLAGS) -Wl,--version-script,$@.ver -o $@ lcec_main.o $(lcec-comon-objs) -lm
-	$(CC) -shared -Bsymbolic $(RTLDFLAGS) -Wl,--version-script,$@.ver -o $@ lcec_main.o $(lcec-common-objs) -lm $(RTEXTRA_LDFLAGS)
+#$(CC) -shared -Bsymbolic -Wl,--version-script,$@.ver -o $@ lcec_main.o $(lcec-comon-objs) -lm
+	$(CC) -shared -Bsymbolic -Wl,--version-script,$@.ver -o $@ lcec_main.o $(lcec-common-objs) -lm $(RTEXTRA_LDFLAGS)
+	chmod -x $@
+
+# The cia402 HAL component is a standalone RTAPI module: no ethercat or
+# device-library linkage, HAL symbols resolve via rtapi at load time.
+cia402.so: cia402.o
+	$(ECHO) Linking $@
+	$(CC) -shared -Bsymbolic -o $@ cia402.o -lm
 	chmod -x $@
 
 lcec_conf: $(lcec-conf-objs) $(lcec-common-objs) liblcecdevices.a
-	$(CC) -o $@ $(lcec-conf-objs) $(lcec-common-objs) -Wl,-rpath,$(LIBDIR) -L$(LIBDIR) -llinuxcnchal -lexpat -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -lethercat -lm
+	$(CC) -o $@ $(lcec-conf-objs) $(lcec-common-objs) -L$(LIBDIR) -llinuxcnchal -lexpat -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -lethercat -lm -ldl $(FUSE3_LIBS) $(EXTRA_LDFLAGS)
 
 lcec_devices: lcec_devices.o $(lcec-common-objs) liblcecdevices.a
-	$(CC) -o $@ lcec_devices.o $(lcec-common-objs) -Wl,-rpath,$(LIBDIR) -L$(LIBDIR) -llinuxcnchal -lexpat -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -lethercat -lm
+	$(CC) -o $@ lcec_devices.o $(lcec-common-objs) -L$(LIBDIR) -llinuxcnchal -lexpat -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -lethercat -lm -ldl $(FUSE3_LIBS) $(EXTRA_LDFLAGS)
 
 lcec_configgen: lcec_configgen.o $(lcec-common-objs) liblcecdevices.a
-	$(CC) -o $@ lcec_configgen.o $(lcec-common-objs) -Wl,-rpath,$(LIBDIR) -L$(LIBDIR) -llinuxcnchal -lexpat -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -lethercat -lm
+	$(CC) -o $@ lcec_configgen.o $(lcec-common-objs) -L$(LIBDIR) -llinuxcnchal -lexpat -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -lethercat -lm -ldl $(FUSE3_LIBS) $(EXTRA_LDFLAGS)
 
 # Rule for compiling tests/*.bin files.  We're naming test excutables *.bin so we can use wildcards in .gitignore and `make clean` to match them.
 tests/%.bin: tests/%.o $(lcec-common-objs) liblcecdevices.a
-	$(CC) -o $@ $(subst .bin,.o,$@) $(lcec-common-objs) -Wl,-rpath,$(LIBDIR) -L$(LIBDIR) -llinuxcnchal -lexpat -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -lethercat -lm
+	$(CC) -o $@ $(subst .bin,.o,$@) $(lcec-common-objs) -L$(LIBDIR) -llinuxcnchal -lexpat -Wl,--whole-archive liblcecdevices.a -Wl,--no-whole-archive -lethercat -lm -ldl -lpthread $(FUSE3_LIBS) $(EXTRA_LDFLAGS)
 

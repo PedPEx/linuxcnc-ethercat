@@ -31,6 +31,7 @@ extern "C" {
 #include "lcec_conf.h"
 #include "lcec_hal_compat.h"
 #include "lcec_rtapi.h"
+#include "lcec_syncunit.h"
 #include <rtapi_ctype.h>
 #include <rtapi_math.h>
 #include <rtapi_string.h>
@@ -72,6 +73,7 @@ extern "C" {
 #define LCEC_RTELLIGENT_VID 0x00000a88
 #define LCEC_WECON_VID      0x00000eff
 #define LCEC_INOVANCE_VID   0x00100000
+#define LCEC_LEADSHINE_VID  0x00004321
 
 // State update period (ns)
 #define LCEC_STATE_UPDATE_PERIOD 1000000000LL
@@ -131,6 +133,11 @@ typedef int (*lcec_slave_preinit_t)(lcec_slave_t *slave);
 typedef int (*lcec_slave_init_t)(int comp_id, lcec_slave_t *slave);
 typedef void (*lcec_slave_cleanup_t)(lcec_slave_t *slave);
 typedef void (*lcec_slave_rw_t)(lcec_slave_t *slave, long period);
+/// @brief Runtime re-initialization hook (documentation/runtime-reinit.md).
+/// Non-realtime; slave held in PREOP after returning to the bus.  Re-apply
+/// every SDO/SII write `_init` did, idempotently; no HAL pins, no
+/// `lcec_pdo_init()`.  Non-zero keeps the slave held and is retried.
+typedef int (*lcec_slave_reinit_t)(lcec_slave_t *slave);
 
 typedef enum {
   MODPARAM_TYPE_BIT,    ///< Modparam value is a single bit.
@@ -154,6 +161,18 @@ typedef struct {
   const char *config_comment;  ///< A comment to added to the output in lcec_configgen.
 } lcec_modparam_doc_t;
 
+/// @brief Definition of a submodule type supported by a modular device.
+///
+/// A modular coupler (e.g. a bus coupler with a backplane) exposes a
+/// NULL-terminated array of these via `lcec_typelist_t.modules`.  The XML
+/// parser uses it to validate `<subModule ident="...">` and its child
+/// `<modParam>` entries.
+typedef struct {
+  const char *name;                       /// name of the module as per ESI file
+  uint32_t ident;                         /// ident of the module as per ESI file, matched against <subModule ident=...>
+  const lcec_modparam_desc_t *modparams;  /// modparams supported by this submodule type (may be NULL)
+} lcec_submodule_desc_t;
+
 /// @brief Definition of a device that LinuxCNC-Ethercat supports.
 typedef struct {
   const char *name;                       ///< The device's name ("EL1008")
@@ -165,6 +184,8 @@ typedef struct {
   const lcec_modparam_desc_t *modparams;  ///< XML modparams, if any
   uint64_t flags;                         ///< Flags, passed through to `proc_init` as `slave->flags`.
   const char *sourcefile;                 ///< Source filename, autopopulated.
+  const lcec_submodule_desc_t *modules;   ///< Module types for modular slaves (bus couplers with `<subModule>`), or NULL
+  lcec_slave_reinit_t proc_reinit;        ///< Optional runtime re-init hook (NULL = no PREOP hold, today's behavior).
 } lcec_typelist_t;
 
 /// @brief Linked list for holding device type definitions.
@@ -245,6 +266,9 @@ typedef struct lcec_slave_state {
   hal_bit_t *state_preop;   ///< Is the device in state `PREOP`?  Equivalant to the `.slave-state-preop` HAL pin.
   hal_bit_t *state_safeop;  ///< Is the device in state `SAFEOP`?  Equivalant to the `.slave-state-safeop` HAL pin.
   hal_bit_t *state_op;      ///< Is the device in state `OP`?  Equivalant to the `.slave-state-op` HAL pin.
+  hal_bit_t *reconfig;        ///< Held in PREOP / being re-initialized.  `.slave-reconfig` pin.
+  hal_bit_t *reconfig_error;  ///< Last re-init failed or the hold timed out.  `.slave-reconfig-error` pin.
+  hal_u32_t *reconfig_count;  ///< Successful runtime re-inits.  `.slave-reconfig-count` pin.
 } lcec_slave_state_t;
 
 typedef struct lcec_pdo_entry_reg {
@@ -253,21 +277,78 @@ typedef struct lcec_pdo_entry_reg {
   ec_pdo_entry_reg_t *pdo_entry_regs;
 } lcec_pdo_entry_reg_t;
 
+/// @brief Per-Sync Unit HAL pins.
+typedef struct lcec_sync_unit_data {
+  hal_u32_t *wkc;             // Output: this unit's domain working counter
+  hal_u32_t *wkc_min;         // Output: min WKC since first complete exchange
+  hal_u32_t *wkc_change_cnt;  // Output: WKC change count since first complete exchange
+  hal_s32_t *wkc_state;       // Output: 0=zero, 1=incomplete, 2=complete (ec_wc_state_t)
+  hal_bit_t *wkc_reset;       // IO: set to 1 to clear min/change stats; self-clears
+  hal_bit_t *fresh;           // Output: new input data was read this cycle
+  hal_bit_t *threaded;        // Output: unit is serviced by its own HAL functs
+  hal_u32_t *late_cnt;        // Output: send ticks that found no new outputs from the unit thread
+  hal_u32_t *stale_cnt;       // Output: unit thread cycles that found no new inputs
+#ifdef RTAPI_TASK_PLL_SUPPORT
+  hal_s32_t *phase_err;           // Output: unit thread start vs target (ns)
+  hal_s32_t *pll_out;             // Output: period correction applied to the unit thread (ns)
+  hal_bit_t *phase_locked;        // Output: unit thread is locked to its slot on the DC grid
+  lcec_param_u32_t phase_offset;  // Param: target start of the unit thread after the receive tick (ns)
+  int32_t phase_lock_cnt;         // Internal: consecutive cycles inside the lock window
+#endif
+  uint32_t wkc_last;  // Internal: previous WKC value
+  int wkc_full_seen;  // Internal: domain reached EC_WC_COMPLETE at least once
+} lcec_sync_unit_data_t;
+
+/// @brief A Sync Unit: one EtherCAT domain exchanged every `cycle_divider`
+/// master cycles.
+///
+/// By default the master's read/write functs run the unit's drivers.  A unit
+/// with a divider of 2 or more also exports its own read/write functs; once
+/// those run in a HAL thread of the unit's cycle, the drivers run there
+/// instead and the master thread only moves the process image:
+///
+///   bus thread:  receive -> domain image -> rx (seqlock)
+///   unit thread: rx -> work image -> proc_read ... proc_write -> tx[]
+///   bus thread:  tx[tx_idx] -> domain image -> queue -> send
+///
+/// The bus thread never waits on the unit thread: rx is a seqlock only the
+/// (lower priority) unit thread retries on, tx is double buffered.
 typedef struct lcec_sync_unit {
   struct lcec_sync_unit *prev;
   struct lcec_sync_unit *next;
+  lcec_master_t *master;
   char name[LCEC_CONF_STR_MAXLEN];
   uint32_t cycle_time;
   unsigned int cycle_divider;
-  unsigned int cycle_counter;
+  unsigned int phase;  ///< Master cycle within the unit cycle the domain is sent on.
   int pdo_entry_count;
   lcec_pdo_entry_reg_t *regs;
   ec_domain_t *domain;
-  uint8_t *process_data;
+  uint8_t *process_data;  ///< The domain's process image.
   int process_data_len;
+  uint8_t *pd;  ///< The image the unit's drivers work on; see lcec_slave_pd().
   int queued;
   int process;
   int write;
+  lcec_sync_unit_data_t *hal_data;  ///< Unit pins, NULL for a master with a single unit.
+
+  // threaded operation (divider >= 2 only)
+  int threaded;          ///< Set by the unit read funct on its first call.
+  uint8_t *work;         ///< Image the drivers use in the unit thread.
+  lcec_su_xfer_t xfer;   ///< Image handoff with the bus thread.
+  uint32_t rx_gen_seen;  ///< Last received image the unit thread consumed.
+  uint32_t tx_gen_sent;  ///< Last output image the bus thread sent.
+  uint8_t *staged;       ///< Bus thread copy of the outputs, checked before it reaches the domain.
+  uint32_t pd_check;     ///< Unit cycles until the lcec_slave_pd() check, 0 once done.
+  int torn;              ///< The unit thread could not get a consistent rx image this cycle.
+  int task;              ///< rtapi task id of the thread running the unit's read funct.
+  int task_warned;       ///< One-shot guard for a write funct in the wrong thread.
+  int late_run;          ///< Consecutive send ticks without new outputs.
+  int stall_warned;      ///< One-shot guard for the stalled unit message.
+#ifdef RTAPI_TASK_PLL_SUPPORT
+  int pll_task;   ///< rtapi task id of the thread running the unit funct, or -1.
+  int pll_owner;  ///< This unit steers that thread's period.
+#endif
 } lcec_sync_unit_t;
 
 typedef struct lcec_master {
@@ -284,6 +365,10 @@ typedef struct lcec_master {
   lcec_sync_unit_t *first_sync_unit;
   lcec_sync_unit_t *last_sync_unit;
   int sync_units_started;
+  int sync_unit_count;
+  int64_t next_tick;  ///< Grid index of the tick the next write sends; tick 0 is the activation app time.
+  lcec_su_tick_t tick;  ///< Latest bus tick, for Sync Unit threads phase-locking to it.
+  int bus_task;         ///< rtapi task id of the thread running the master's read funct.
   lcec_slave_t *first_slave;
   lcec_slave_t *last_slave;
   lcec_master_data_t *hal_data;
@@ -346,6 +431,15 @@ typedef struct {
   LCEC_CONF_MODPARAM_VAL_T value;  /// The value set in `<modparam name="..." value="..."/>`
 } lcec_slave_modparam_t;
 
+/// @brief A submodule configured on a modular slave, reconstructed from `<subModule>`.
+typedef struct lcec_slave_submodule {
+  struct lcec_slave_submodule *next;  /// Next submodule on the same slave, or NULL.
+  uint8_t id;                         /// Slot id from `<subModule id="...">`.
+  uint32_t ident;                     /// Module ident from `<subModule ident="...">`.
+  char name[LCEC_CONF_STR_MAXLEN];    /// Name from `<subModule name="...">`.
+  lcec_slave_modparam_t *modparams;   /// This submodule's modparams, id=-1 terminated (NULL if none).
+} lcec_slave_submodule_t;
+
 /// @brief EtherCAT slave.
 typedef struct lcec_slave {
   lcec_slave_t *prev;                         ///< Next slave
@@ -368,6 +462,13 @@ typedef struct lcec_slave {
   lcec_slave_cleanup_t proc_cleanup;          ///< Calback for cleaning up the device.
   lcec_slave_rw_t proc_read;                  ///< Callback for reading from the device.
   lcec_slave_rw_t proc_write;                 ///< Callback for writing to the device.
+  lcec_slave_reinit_t proc_reinit;            ///< Callback for runtime re-initialization, if any.
+  int reinit_requested;                       ///< RT thread: master reports a PREOP hold (or timeout).
+  int reinit_in_progress;                     ///< Helper thread: `proc_reinit` running.
+  int reinit_error;                           ///< Last re-init or release failed.
+  uint32_t reinit_count;                      ///< Successful runtime re-inits.
+  long reinit_last_attempt;                   ///< Ticks of the last attempt (retry pacing).
+  long reinit_released;                       ///< Ticks of the last release (stale-state filter).
   lcec_slave_state_t *hal_state_data;         ///< HAL state data.
   void *hal_data;                             ///< HAL data, device driver specific.
   int generic_pdo_entry_count;                ///< The number of generic PDO entries.
@@ -377,13 +478,25 @@ typedef struct lcec_slave {
   lcec_slave_sdoconf_t *sdo_config;           ///< SDO config.
   lcec_slave_idnconf_t *idn_config;           ///< IDN config.
   lcec_slave_modparam_t *modparams;           ///< modParams.
+  lcec_slave_submodule_t *submodules;         ///< Sub-module slots (modular couplers).
   const LCEC_CONF_FSOE_T *fsoeConf;           ///< Safety config.
   int is_fsoe_logic;                          ///< Device supports FSoE safety logic.
   unsigned int *fsoe_slave_offset;            ///< FSoE slave offset.
   unsigned int *fsoe_master_offset;           ///< FSoE master offset.
   uint64_t flags;                             ///< Flags, as defined by the driver itself.
   lcec_pdo_entry_reg_t *regs;
+  int pd_used;  ///< The driver called lcec_slave_pd() at least once.
 } lcec_slave_t;
+
+/// @brief Process image for a slave's proc_read/proc_write callbacks.
+///
+/// PDO offsets from lcec_pdo_init() index into this.  Drivers must use it
+/// rather than `master->process_data`: a Sync Unit serviced from its own HAL
+/// thread works on a private copy of its domain image.
+static inline uint8_t *lcec_slave_pd(lcec_slave_t *slave) {
+  slave->pd_used = 1;  // see the lcec_slave_pd() check in lcec_read_sync_unit()
+  return slave->sync_unit->pd;
+}
 
 /// @brief HAL pin description.
 typedef struct {
@@ -459,6 +572,31 @@ int lcec_write_sdo8_modparam(lcec_slave_t *slave, uint16_t index, uint8_t subind
 int lcec_write_sdo16_modparam(lcec_slave_t *slave, uint16_t index, uint8_t subindex, uint16_t value, const char *mpname);
 int lcec_write_sdo32_modparam(lcec_slave_t *slave, uint16_t index, uint8_t subindex, uint32_t value, const char *mpname);
 
+// SII (EEPROM) access, 16-bit word offsets as in `ethercat sii_read`.
+// Needs a libethercat with EC_HAVE_SII_ACCESS, else -ENOSYS.
+#define LCEC_SII_FIRST_CATEGORY 0x40  ///< Word offset of the first SII category header.
+#define LCEC_SII_CAT_STRINGS    0x000A
+#define LCEC_SII_CAT_GENERAL    0x001E
+#define LCEC_SII_CAT_FMMU       0x0028
+#define LCEC_SII_CAT_SYNCM      0x0029
+#define LCEC_SII_CAT_TXPDO      0x0032
+#define LCEC_SII_CAT_RXPDO      0x0033
+#define LCEC_SII_GENERAL_COE_WORD 2  ///< Word inside the general category holding the CoE details byte (high byte).
+// CoE details bits (ETG.1000.6 SII general category, byte 5).
+#define LCEC_SII_COE_ENABLE_SDO             0x01
+#define LCEC_SII_COE_ENABLE_SDO_INFO        0x02
+#define LCEC_SII_COE_ENABLE_PDO_ASSIGN      0x04
+#define LCEC_SII_COE_ENABLE_PDO_CONFIG      0x08
+#define LCEC_SII_COE_ENABLE_UPLOAD_AT_START 0x10
+#define LCEC_SII_COE_ENABLE_SDO_COMPLETE    0x20
+int lcec_sii_read16(lcec_slave_t *slave, uint16_t word_offset, uint16_t *value);
+int lcec_sii_write16(lcec_slave_t *slave, uint16_t word_offset, uint16_t value);
+int lcec_sii_find_category(lcec_slave_t *slave, uint16_t cat_type, uint16_t *word_offset, uint16_t *word_count);
+int lcec_sii_update_coe_details(lcec_slave_t *slave, uint8_t set_mask, uint8_t clear_mask, int *changed);
+int lcec_slave_apply_sdo_config(lcec_slave_t *slave);
+int lcec_reinit_hold_available(void);
+int lcec_slave_config_reinit_done(lcec_slave_t *slave);
+
 int lcec_pin_newf(hal_type_t type, hal_pin_dir_t dir, void **data_ptr_addr, const char *fmt, ...);
 int lcec_pin_newf_list(void *base, const lcec_pindesc_t *list, ...);
 int lcec_param_newf(hal_type_t type, hal_param_dir_t dir, void *data_addr, const char *fmt, ...);
@@ -501,5 +639,17 @@ int lcec_append_pdo_entry_reg(lcec_pdo_entry_reg_t *dest, lcec_pdo_entry_reg_t *
 
 void *lcec_hal_malloc(size_t size, const char *file, const char *func, int line);
 void *lcec_malloc(size_t size, const char *file, const char *func, int line);
+
+/// @brief Find a configured submodule on a slave by its slot id.
+/// @param[in] slave the slave (modular coupler) to search.
+/// @param[in] id    the slot id from <submodule id="...">.
+/// @returns a pointer to the matching submodule, or NULL if not found.
+lcec_slave_submodule_t *lcec_submodule_find(lcec_slave_t *slave, uint8_t id);
+
+/// @brief Get a modparam value from a submodule by its numeric id.
+/// @param[in] submodule the submodule to search (e.g. from lcec_submodule_find).
+/// @param[in] id        the modparam id from the submodule type's lcec_modparam_desc_t.
+/// @returns a pointer to the value union, or NULL if that modparam was not set.
+LCEC_CONF_MODPARAM_VAL_T *lcec_submodule_modparam_get(lcec_slave_submodule_t *submodule, int id);
 
 #endif

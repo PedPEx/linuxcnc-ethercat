@@ -22,7 +22,10 @@
 #define _LCEC_CONF_H_
 
 #include <ecrt.h>
-#include <hal.h>
+// lcec_hal_compat.h (not plain hal.h): it reinstates the legacy hal_*_t
+// data typedefs on HAL_API_VERSION >= 1, and lcec.h includes this header
+// before its own lcec_hal_compat.h include.
+#include "lcec_hal_compat.h"
 
 #define LCEC_MODULE_NAME "lcec"
 
@@ -51,7 +54,9 @@ typedef enum {
   lcecConfTypeIdnDataRaw,
   lcecConfTypeInitCmds,
   lcecConfTypeComplexEntry,
-  lcecConfTypeModParam
+  lcecConfTypeModParam,
+  lcecConfTypeSubModule,          ///< A `<subModule>` of a modular slave (bus coupler)
+  lcecConfTypeSubModuleModParam,  /// Submodule Implementation
 } LCEC_CONF_TYPE_T;
 
 typedef enum {
@@ -93,6 +98,7 @@ typedef struct {
   size_t idnConfigLength;
   unsigned int modParamCount;
   uint32_t syncUnitCycle;
+  uint32_t syncUnitPhase;
   char syncUnit[LCEC_CONF_STR_MAXLEN];
   char name[LCEC_CONF_STR_MAXLEN];
 } LCEC_CONF_SLAVE_T;
@@ -168,6 +174,15 @@ typedef struct {
   size_t length;
   uint8_t data[];
 } LCEC_CONF_IDNCONF_T;
+
+/// A `<subModule>` of a modular slave: slot id, module ident, HAL name.
+typedef struct {
+  LCEC_CONF_TYPE_T confType;
+  uint8_t id;  // slot id
+  uint32_t ident;
+  unsigned int modParamCount;
+  char name[LCEC_CONF_STR_MAXLEN];
+} LCEC_CONF_SUBMODULE_T;
 
 typedef union {
   hal_bit_t bit;

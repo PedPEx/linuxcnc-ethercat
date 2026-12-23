@@ -10,12 +10,19 @@ on:
     workflow_dispatch:
     schedule:
         # Weekly, so the HAL-next side keeps tracking linuxcnc master even
-        # when nothing pushes, and the linuxcnc-master-debs cache stays warm
-        # for per-push runs.
+        # when nothing pushes - a future upstream HAL break shows up here
+        # first - and the linuxcnc 2.10 deb cache stays warm for per-push
+        # runs.
         - cron: '23 4 * * 1'
 
 permissions:
     contents: read
+
+env:
+    # Build libethercat from this ref of linuxcnc-ethercat/ethercat instead
+    # of installing libethercat-dev from the apt repo. Lets a PR be built
+    # against a master branch whose API is not released yet. Empty = apt.
+    ETHERCAT_SOURCE_REF: ''
 
 jobs:
     build-deb:
@@ -31,7 +38,7 @@ jobs:
                 # variants there.
                 arch: [amd64, arm64]
                 exclude:
-                    # linuxcnc master needs a C++20 compiler; bullseye's
+                    # linuxcnc 2.10 needs a C++20 compiler; bullseye's
                     # gcc 10 fails configure. No bullseye system will ever
                     # run new-API linuxcnc, so a +getset deb is useless
                     # there - bullseye stays legacy-only.
@@ -40,7 +47,11 @@ jobs:
                 include:
                     # hal_api=legacy: 2.9-era HAL headers from the repos.
                     # hal_api=next: linuxcnc master built from source (new
-                    # getter/setter API); see release.yml for the details.
+                    # getter/setter API, 64-bit opaque handles since
+                    # 2.10.0~pre2). Master is tracked on purpose: a red run
+                    # here is the early warning that upstream broke the HAL
+                    # API again. Releases build a pinned tag instead; see
+                    # release.yml.
                     #
                     # linuxcnc_org_repo: build against linuxcnc.org's
                     # linuxcnc-uspace-dev instead of Debian main. Needed on
@@ -111,7 +122,13 @@ jobs:
                   apt-get update
                   apt-get install -y --no-install-recommends \
                       git build-essential devscripts debhelper \
-                      libethercat-dev libexpat1-dev yapps2
+                      libexpat1-dev libfuse3-dev yapps2
+                  if [ -n "${ETHERCAT_SOURCE_REF}" ]; then
+                      apt-get install -y --no-install-recommends \
+                          autoconf automake libtool pkg-config dkms
+                  else
+                      apt-get install -y --no-install-recommends libethercat-dev
+                  fi
                   if [ "${HAL_API}" = "legacy" ]; then
                       apt-get install -y --no-install-recommends linuxcnc-uspace-dev
                   fi
@@ -124,7 +141,18 @@ jobs:
             - name: Mark repo as safe (container runs as root)
               run: git config --global --add safe.directory "$PWD"
 
-            - name: Build and install linuxcnc master
+            - name: Build and install libethercat from source
+              if: env.ETHERCAT_SOURCE_REF != ''
+              run: |
+                  set -e
+                  git clone --depth 1 --branch "${ETHERCAT_SOURCE_REF}" \
+                      https://github.com/linuxcnc-ethercat/ethercat.git /tmp/ethercat
+                  cd /tmp/ethercat
+                  ./script/build-deb.sh
+                  dpkg -i ../libethercat_*.deb ../libethercat-dev_*.deb
+                  grep -c EC_HAVE_REINIT_HOLD /usr/include/ecrt.h
+
+            - name: Build and install linuxcnc 2.10
               if: matrix.hal_api == 'next'
               uses: ./.github/actions/linuxcnc-master-debs
               with:
@@ -159,10 +187,31 @@ jobs:
                       cp "$src" "dist/${base}_${{ matrix.distro }}${{ matrix.hal_api == 'next' && '-next' || '' }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}_${suffix}"
                   done
 
+
+            - name: Verify vanilla libethercat compatibility
+              run: ./scripts/check-optional-ethercat-symbols.sh
+
+            - name: Verify CUSE serial support
+              # The EL6001/EL6021 driver exposes its tty via CUSE, which
+              # needs libfuse3 >= 3.12 at build time. bullseye ships 3.10
+              # and legitimately builds without it; everywhere else a
+              # missing libfuse3 NEEDED entry means the build silently
+              # dropped the feature (e.g. libfuse3-dev not installed).
+              # Fail loudly instead of shipping a half-baked package.
+              if: matrix.distro != 'debian-11'
+              run: |
+                  if ! objdump -p src/lcec.so | grep -q 'NEEDED.*libfuse3'; then
+                      echo "::error::lcec.so was built without CUSE support (libfuse3 >= 3.12 missing?)"
+                      exit 1
+                  fi
+
             - name: Run tests
               run: |
                   cd src
                   make test
+
+            - name: Check ESI-generated headers are current
+              run: ./scripts/check-generated-headers.sh
 
             - name: Upload deb artifact
               uses: actions/upload-artifact@v7
