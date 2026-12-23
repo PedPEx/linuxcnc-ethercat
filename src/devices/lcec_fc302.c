@@ -31,9 +31,12 @@
 ///     0x6040:00  ControlWord   u16
 ///     0x6042:00  Target VL     s16
 ///
-///   TxPDO 0x1A16  (SM3, drive -> master):
-///     0x6041:00  StatusWord    u16
-///     0x6044:00  Actual VL     s16
+///   TxPDO 0x1A16  (SM3, drive -> master), 16 bit each:
+///     0x6041:00  StatusWord    0x6044:00  Actual VL
+///     0x2651:00  Speed         0x2679:00  Feedback
+///     0x264A:00  Power         0x2650:00  Torque [Nm]
+///     0x2655:00  Torque [%]    0x2661:00  Brake energy avg
+///     0x265E:00  DC link       last slot: see tempSlotSource
 ///
 /// ANY additional PDO container (0x1617, 0x1618, 0x1A17, ...) causes:
 ///   SDO abort 0x06020000 "This object does not exist in the object directory"
@@ -46,7 +49,6 @@
 ///   0x217C/0x217D (jog/qstop ramps)
 ///   0x237A/0x237B (bus jog speeds)
 ///   0x224E (digital relay ctrl)
-///   0x264A/0x264E/0x2652/... (monitoring)
 ///   0x200F (actual setup readout)
 ///
 /// Consequence: ALL of the above must be handled via SDO writes at
@@ -124,8 +126,8 @@
 ///      "Received mailbox protocol 0x02 / Failed to process SDO request"
 ///    This warning is HARMLESS and expected. The srv-supported-modes and
 ///    srv-supports-mode-* HAL pins will show 0 at runtime.
-///    The Infos-RO SDO monitoring deliberately waits 3000 servo cycles
-///    (~3s) after OP before issuing the first request, to allow the
+///    The Infos-RO SDO monitoring deliberately waits 5000 servo cycles
+///    (~5s at 1 kHz) after OP before issuing the first request, to allow the
 ///    pending 0x6502 response to drain from the FC302 mailbox buffer.
 ///    Without this delay the first Infos-RO request collides with the
 ///    stale 0x6502 response, causing "wrong SDO" errors and EtherCAT
@@ -216,10 +218,7 @@ static const lcec_modparam_desc_t modparams_perchannel[] = {
     // Danfoss digital/relay
     {"digitalRelayCtrl", M_DIGITAL_RELAY_CTRL, MODPARAM_TYPE_U32},
     // Infos-RO SDO monitoring enable bitmask
-    // Bit 0=power-kw  1=motor-current  2=dc-link-voltage  3=motor-thermal-pct
-    // Bit 4=kty-temperature  5=heatsink-temp  6=inverter-thermal-pct
-    // Bits 7-8: unused  9=kwh-counter  10=modes-op-display  11=operating-hours  12=running-hours
-    // Example: 0x7FF enables all 11 channels
+    // Bits 0-7, see chan_docs. Example: 0xFF enables all 8 channels
     {"sdoReadConfig",    M_SDO_READ_CONFIG,    MODPARAM_TYPE_U32},
     {"tempSlotSource",   M_TEMP_SLOT_SOURCE,   MODPARAM_TYPE_U32},
     {NULL},
@@ -229,43 +228,45 @@ static const lcec_modparam_desc_t modparams_base[] = {
     {NULL},
 };
 
+// {name, default value, comment}. Without a default, lcec_configgen lists the
+// comment only and the drive keeps its stored value.
 static const lcec_modparam_doc_t chan_docs[] = {
-    {"accelDeltaSpeed",
+    {"accelDeltaSpeed", NULL,
      "SDO 0x6048:01 (U32). CiA 402 acceleration ramp numerator "
      "[velocity-unit]. accel = accelDeltaSpeed / accelDeltaTime."},
-    {"accelDeltaTime",
+    {"accelDeltaTime", NULL,
      "SDO 0x6048:02 (U16, max 65535). CiA 402 acceleration ramp denominator "
      "[time-unit]. Default on device: 3."},
-    {"decelDeltaSpeed",
+    {"decelDeltaSpeed", NULL,
      "SDO 0x6049:01 (U32). CiA 402 deceleration ramp numerator [velocity-unit]."},
-    {"decelDeltaTime",
+    {"decelDeltaTime", NULL,
      "SDO 0x6049:02 (U16, max 65535). CiA 402 deceleration ramp denominator. "
      "Default on device: 3."},
-    {"vlDimNumerator",
+    {"vlDimNumerator", NULL,
      "SDO 0x604C:01 (S32). VL dimension factor numerator. "
      "v_physical = v_raw * num / denom. Default: 1."},
-    {"vlDimDenominator",
+    {"vlDimDenominator", NULL,
      "SDO 0x604C:02 (S32, != 0). VL dimension factor denominator. Default: 1."},
-    {"ramp1Up",
+    {"ramp1Up", NULL,
      "SDO 0x2155:00 (U32). FC302 par. 3-41: Ramp 1 up time."},
-    {"ramp1Down",
+    {"ramp1Down", NULL,
      "SDO 0x2156:00 (U32). FC302 par. 3-42: Ramp 1 down time."},
-    {"ramp2Up",
+    {"ramp2Up", NULL,
      "SDO 0x215F:00 (U32). FC302 par. 3-51: Ramp 2 up time."},
-    {"ramp2Down",
+    {"ramp2Down", NULL,
      "SDO 0x2160:00 (U32). FC302 par. 3-52: Ramp 2 down time."},
-    {"jogRampTime",
+    {"jogRampTime", NULL,
      "SDO 0x217C:00 (U32). FC302 par. 3-80: Jog ramp time."},
-    {"qstopRampTime",
+    {"qstopRampTime", NULL,
      "SDO 0x217D:00 (U32). FC302 par. 3-81: Quick-stop ramp time."},
-    {"busJog1Speed",
+    {"busJog1Speed", NULL,
      "SDO 0x237A:00 (U16). FC302 par. 8-90: Bus jog 1 speed."},
-    {"busJog2Speed",
+    {"busJog2Speed", NULL,
      "SDO 0x237B:00 (U16). FC302 par. 8-91: Bus jog 2 speed."},
-    {"digitalRelayCtrl",
+    {"digitalRelayCtrl", NULL,
      "SDO 0x224E:00 (U32). FC302 par. 5-90: Digital and Relay Bus Control. "
      "Bit-coded control of digital outputs and relays via bus."},
-    {"tempSlotSource",
+    {"tempSlotSource", "1639",
      "FC302 par. 12-22.9 value (as 16xx number). Selects which temperature "
      "sensor is mapped to the last TxPDO slot (always 16-bit). "
      "1618=Infos-RO-PDO.motor-thermal-pct (0x2652, unsigned %) | "
@@ -275,7 +276,7 @@ static const lcec_modparam_doc_t chan_docs[] = {
      "1639=Infos-RO-PDO.ctrl-card-temp (0x2667, signed degC, DEFAULT). "
      "The HAL pin name and type change accordingly. "
      "Match this to your FC302 par. 12-22.9 setting."},
-    {"sdoReadConfig",
+    {"sdoReadConfig", "0",
      "Bitmask enabling Infos-RO acyclic SDO monitoring channels. "
      "Bit 0=motor-thermal-pct (0x2652) | Bit 1=kty-temperature (0x2653) | "
      "Bit 2=heatsink-temp (0x2662) | Bit 3=inverter-thermal-pct (0x2663) | "
@@ -398,10 +399,8 @@ typedef struct {
 // available cyclically; everything else is SDO-only via modParams.
 // ---------------------------------------------------------------------------
 
-// srv-target-vl and srv-actual-vl are registered directly via hal_pin_newf()
-// in lcec_danfoss_fc302_init() to ensure the correct lcec.m0.FC302.* prefix.
-// lcec_pin_newf_list() does not prepend the module/master/slave path for
-// device-specific pins, so it cannot be used here.
+// srv-target-vl, srv-actual-vl and the monitoring pins are created with
+// lcec_pin_newf() in lcec_danfoss_fc302_init().
 
 // ---------------------------------------------------------------------------
 // Helper: register a startup SDO (16-bit) with range check
@@ -794,7 +793,6 @@ static int lcec_danfoss_fc302_init(int comp_id, lcec_slave_t *slave) {
 
     // Register new cyclic PDO HAL pins
     {
-        char pname[HAL_NAME_LEN + 1];
         const struct { void **ptr; hal_type_t type; const char *suffix; } pdo_pins[] = {
             {(void**)&hal_data->speed_rpm,       HAL_S32, "Infos-RO-PDO.speed-rpm"},
             {(void**)&hal_data->feedback_rpm,    HAL_S32, "Infos-RO-PDO.feedback-rpm"},
@@ -805,13 +803,10 @@ static int lcec_danfoss_fc302_init(int comp_id, lcec_slave_t *slave) {
             {(void**)&hal_data->dc_link_voltage, HAL_U32, "Infos-RO-PDO.dc-link-voltage"},
         };
         for (int i = 0; i < 7; i++) {
-            rtapi_snprintf(pname, sizeof(pname), "%s.%s.%s.%s",
-                LCEC_MODULE_NAME, slave->master->name,
-                slave->name, pdo_pins[i].suffix);
-            if ((err = hal_pin_new(pname, pdo_pins[i].type, HAL_OUT,
-                                   pdo_pins[i].ptr, comp_id)) != 0) {
-                rtapi_print_msg(RTAPI_MSG_ERR,
-                    LCEC_MSG_PFX "Failed to create pin %s\n", pname);
+            if ((err = lcec_pin_newf(pdo_pins[i].type, HAL_OUT, pdo_pins[i].ptr,
+                                     "%s.%s.%s.%s", LCEC_MODULE_NAME,
+                                     slave->master->name, slave->name,
+                                     pdo_pins[i].suffix)) != 0) {
                 return err;
             }
         }
@@ -835,20 +830,19 @@ static int lcec_danfoss_fc302_init(int comp_id, lcec_slave_t *slave) {
                 if (ts[i].par == par) { pin_name = ts[i].pin; sgn = ts[i].sgn; break; }
             }
             hal_data->temp_slot_signed = sgn;
-            char pname[HAL_NAME_LEN + 1];
-            rtapi_snprintf(pname, sizeof(pname), "%s.%s.%s.%s",
-                LCEC_MODULE_NAME, slave->master->name, slave->name, pin_name);
             if (sgn) {
-                if ((err = hal_pin_new(pname, HAL_S32, HAL_OUT,
-                                       (void **)&hal_data->temp_slot_s32, comp_id)) != 0)
+                if ((err = lcec_pin_newf(HAL_S32, HAL_OUT, (void **)&hal_data->temp_slot_s32,
+                                         "%s.%s.%s.%s", LCEC_MODULE_NAME,
+                                         slave->master->name, slave->name, pin_name)) != 0)
                     return err;
-                *(hal_data->temp_slot_s32) = 0;
+                LCEC_PIN_S32_SET(hal_data->temp_slot_s32, 0);
                 hal_data->temp_slot_u32 = NULL;
             } else {
-                if ((err = hal_pin_new(pname, HAL_U32, HAL_OUT,
-                                       (void **)&hal_data->temp_slot_u32, comp_id)) != 0)
+                if ((err = lcec_pin_newf(HAL_U32, HAL_OUT, (void **)&hal_data->temp_slot_u32,
+                                         "%s.%s.%s.%s", LCEC_MODULE_NAME,
+                                         slave->master->name, slave->name, pin_name)) != 0)
                     return err;
-                *(hal_data->temp_slot_u32) = 0;
+                LCEC_PIN_U32_SET(hal_data->temp_slot_u32, 0);
                 hal_data->temp_slot_s32 = NULL;
             }
             rtapi_print_msg(RTAPI_MSG_INFO,
@@ -858,34 +852,19 @@ static int lcec_danfoss_fc302_init(int comp_id, lcec_slave_t *slave) {
         }
     }
 
-    // Register VL HAL pins via hal_pin_new() with pre-formatted name.
-    // hal_pin_newf() is not available in this LinuxCNC build; use
-    // rtapi_snprintf() + hal_pin_new() instead.
-    {
-        char pin_name[HAL_NAME_LEN + 1];
-
-        rtapi_snprintf(pin_name, sizeof(pin_name), "%s.%s.%s.srv-target-vl",
-                       LCEC_MODULE_NAME, slave->master->name, slave->name);
-        if ((err = hal_pin_new(pin_name, HAL_S32, HAL_IN,
-                               (void **)&hal_data->target_vl,
-                               comp_id)) != 0) {
-            rtapi_print_msg(RTAPI_MSG_ERR,
-                LCEC_MSG_PFX "Failed to create pin %s\n", pin_name);
-            return err;
-        }
-        *(hal_data->target_vl) = 0;
-
-        rtapi_snprintf(pin_name, sizeof(pin_name), "%s.%s.%s.srv-actual-vl",
-                       LCEC_MODULE_NAME, slave->master->name, slave->name);
-        if ((err = hal_pin_new(pin_name, HAL_S32, HAL_OUT,
-                               (void **)&hal_data->actual_vl,
-                               comp_id)) != 0) {
-            rtapi_print_msg(RTAPI_MSG_ERR,
-                LCEC_MSG_PFX "Failed to create pin %s\n", pin_name);
-            return err;
-        }
-        *(hal_data->actual_vl) = 0;
+    // Register VL HAL pins
+    if ((err = lcec_pin_newf(HAL_S32, HAL_IN, (void **)&hal_data->target_vl,
+                             "%s.%s.%s.srv-target-vl", LCEC_MODULE_NAME,
+                             slave->master->name, slave->name)) != 0) {
+        return err;
     }
+    LCEC_PIN_S32_SET(hal_data->target_vl, 0);
+    if ((err = lcec_pin_newf(HAL_S32, HAL_OUT, (void **)&hal_data->actual_vl,
+                             "%s.%s.%s.srv-actual-vl", LCEC_MODULE_NAME,
+                             slave->master->name, slave->name)) != 0) {
+        return err;
+    }
+    LCEC_PIN_S32_SET(hal_data->actual_vl, 0);
 
     // -----------------------------------------------------------------------
     // modes-op-display (0x6061) - always-on SDO read
@@ -906,32 +885,23 @@ static int lcec_danfoss_fc302_init(int comp_id, lcec_slave_t *slave) {
         hal_data->modes_op_running = 0;
         hal_data->modes_op_startup = FC302_MON_STARTDELAY;
 
-        char pname[HAL_NAME_LEN + 1];
-        rtapi_snprintf(pname, sizeof(pname), "%s.%s.%s.modes-op-display",
-            LCEC_MODULE_NAME, slave->master->name, slave->name);
-        if ((err = hal_pin_new(pname, HAL_U32, HAL_OUT,
-                               (void **)&hal_data->modes_op_display,
-                               comp_id)) != 0) {
-            rtapi_print_msg(RTAPI_MSG_ERR,
-                LCEC_MSG_PFX "Failed to create pin %s\n", pname);
+        if ((err = lcec_pin_newf(HAL_U32, HAL_OUT, (void **)&hal_data->modes_op_display,
+                                 "%s.%s.%s.modes-op-display", LCEC_MODULE_NAME,
+                                 slave->master->name, slave->name)) != 0) {
             return err;
         }
-        *(hal_data->modes_op_display) = 0;
+        LCEC_PIN_U32_SET(hal_data->modes_op_display, 0);
     }
 
     // -----------------------------------------------------------------------
     // Infos-RO acyclic SDO monitoring setup
     //
     // Channels enabled by sdoReadConfig modParam bitmask.
-    // Each bit corresponds to one object (bit 0 = 0x264A, bit 1 = 0x264E, ...).
+    // Each bit corresponds to one object, see the table below.
     // If no bits set: no pins, no requests, no sdo-busy pin created.
     // -----------------------------------------------------------------------
     {
         // Full definition table - bit position = index into this array.
-        // Gaps (NULL nm) are silently skipped even if the bit is set.
-        // Bit 3,4,5,6,9 = temperatures + kWh  (SDO only, not in PDO)
-        // Bit 11 = operating-hours (0x25DC)
-        // Bit 12 = running-hours   (0x25DD)
         // Compact bitmask: bits 0-7, no gaps.
         // sdoReadConfig = 0xFF enables all 8 channels.
         struct { uint16_t idx; uint8_t sidx; size_t sz; int sgn; const char *nm; } all[] = {
@@ -955,8 +925,7 @@ static int lcec_danfoss_fc302_init(int comp_id, lcec_slave_t *slave) {
                 "Infos-RO monitoring disabled\n",
                 slave->master->name, slave->name);
         } else {
-            char pname[HAL_NAME_LEN + 1];
-            int  n = 0;
+            int n = 0;
 
             for (int i = 0; i < FC302_MON_COUNT; i++) {
                 if (!(mask & (1u << i))) continue;
@@ -979,31 +948,31 @@ static int lcec_danfoss_fc302_init(int comp_id, lcec_slave_t *slave) {
                 }
                 ecrt_sdo_request_timeout(m->req, 1000);
 
-                rtapi_snprintf(pname, sizeof(pname), "%s.%s.%s.%s",
-                    LCEC_MODULE_NAME, slave->master->name,
-                    slave->name, m->pin_name);
                 if (m->is_signed) {
-                    if ((err = hal_pin_new(pname, HAL_S32, HAL_OUT,
-                                           (void **)&m->pin_s32, comp_id)) != 0)
+                    if ((err = lcec_pin_newf(HAL_S32, HAL_OUT, (void **)&m->pin_s32,
+                                             "%s.%s.%s.%s", LCEC_MODULE_NAME,
+                                             slave->master->name, slave->name,
+                                             m->pin_name)) != 0)
                         return err;
-                    *(m->pin_s32) = 0;
+                    LCEC_PIN_S32_SET(m->pin_s32, 0);
                 } else {
-                    if ((err = hal_pin_new(pname, HAL_U32, HAL_OUT,
-                                           (void **)&m->pin_u32, comp_id)) != 0)
+                    if ((err = lcec_pin_newf(HAL_U32, HAL_OUT, (void **)&m->pin_u32,
+                                             "%s.%s.%s.%s", LCEC_MODULE_NAME,
+                                             slave->master->name, slave->name,
+                                             m->pin_name)) != 0)
                         return err;
-                    *(m->pin_u32) = 0;
+                    LCEC_PIN_U32_SET(m->pin_u32, 0);
                 }
                 n++;
             }
             hal_data->mon_count = n;
 
             // Infos-RO.sdo-busy (only created when at least one channel active)
-            rtapi_snprintf(pname, sizeof(pname), "%s.%s.%s.Infos-RO.sdo-busy",
-                LCEC_MODULE_NAME, slave->master->name, slave->name);
-            if ((err = hal_pin_new(pname, HAL_BIT, HAL_OUT,
-                                   (void **)&hal_data->mon_sdo_busy, comp_id)) != 0)
+            if ((err = lcec_pin_newf(HAL_BIT, HAL_OUT, (void **)&hal_data->mon_sdo_busy,
+                                     "%s.%s.%s.Infos-RO.sdo-busy", LCEC_MODULE_NAME,
+                                     slave->master->name, slave->name)) != 0)
                 return err;
-            *(hal_data->mon_sdo_busy) = 0;
+            LCEC_PIN_BIT_SET(hal_data->mon_sdo_busy, 0);
 
             rtapi_print_msg(RTAPI_MSG_INFO,
                 LCEC_MSG_PFX "FC302 %s.%s: Infos-RO %d channel(s) active "
@@ -1035,22 +1004,22 @@ static void lcec_danfoss_fc302_read(lcec_slave_t *slave, long period) {
     lcec_cia402_read_all(slave, hal_data->cia402);
 
     // Read process data
-    uint8_t *pd = slave->master->process_data;
-    *(hal_data->actual_vl)      = (int16_t)EC_READ_U16(&pd[hal_data->actual_vl_os]);
-    *(hal_data->speed_rpm)      = (int16_t)EC_READ_U16(&pd[hal_data->speed_rpm_os]);
-    *(hal_data->feedback_rpm)   = (int16_t)EC_READ_U16(&pd[hal_data->feedback_rpm_os]);
-    *(hal_data->power_kw)       = (int16_t)EC_READ_U16(&pd[hal_data->power_kw_os]);
-    *(hal_data->torque_nm)      = (int16_t)EC_READ_U16(&pd[hal_data->torque_nm_os]);
-    *(hal_data->torque_pct_hr)  = (int16_t)EC_READ_U16(&pd[hal_data->torque_pct_hr_os]);
-    *(hal_data->brake_energy)   = (int16_t)EC_READ_U16(&pd[hal_data->brake_energy_os]);
-    *(hal_data->dc_link_voltage)= EC_READ_U16(&pd[hal_data->dc_link_voltage_os]);
+    uint8_t *pd = lcec_slave_pd(slave);
+    LCEC_PIN_S32_SET(hal_data->actual_vl, (int16_t)EC_READ_U16(&pd[hal_data->actual_vl_os]));
+    LCEC_PIN_S32_SET(hal_data->speed_rpm, (int16_t)EC_READ_U16(&pd[hal_data->speed_rpm_os]));
+    LCEC_PIN_S32_SET(hal_data->feedback_rpm, (int16_t)EC_READ_U16(&pd[hal_data->feedback_rpm_os]));
+    LCEC_PIN_S32_SET(hal_data->power_kw, (int16_t)EC_READ_U16(&pd[hal_data->power_kw_os]));
+    LCEC_PIN_S32_SET(hal_data->torque_nm, (int16_t)EC_READ_U16(&pd[hal_data->torque_nm_os]));
+    LCEC_PIN_S32_SET(hal_data->torque_pct_hr, (int16_t)EC_READ_U16(&pd[hal_data->torque_pct_hr_os]));
+    LCEC_PIN_S32_SET(hal_data->brake_energy, (int16_t)EC_READ_U16(&pd[hal_data->brake_energy_os]));
+    LCEC_PIN_U32_SET(hal_data->dc_link_voltage, EC_READ_U16(&pd[hal_data->dc_link_voltage_os]));
     // Configurable temp slot - pin type determined at init by tempSlotSource
     if (hal_data->temp_slot_signed) {
         if (hal_data->temp_slot_s32)
-            *(hal_data->temp_slot_s32) = (int16_t)EC_READ_U16(&pd[hal_data->fc302_temp_os]);
+            LCEC_PIN_S32_SET(hal_data->temp_slot_s32, (int16_t)EC_READ_U16(&pd[hal_data->fc302_temp_os]));
     } else {
         if (hal_data->temp_slot_u32)
-            *(hal_data->temp_slot_u32) = EC_READ_U16(&pd[hal_data->fc302_temp_os]);
+            LCEC_PIN_U32_SET(hal_data->temp_slot_u32, EC_READ_U16(&pd[hal_data->fc302_temp_os]));
     }
 
     // -----------------------------------------------------------------------
@@ -1067,8 +1036,7 @@ static void lcec_danfoss_fc302_read(lcec_slave_t *slave, long period) {
     } else {
         ec_request_state_t ms = ecrt_sdo_request_state(hal_data->modes_op_req);
         if (ms == EC_REQUEST_SUCCESS) {
-            *(hal_data->modes_op_display) =
-                EC_READ_U8(ecrt_sdo_request_data(hal_data->modes_op_req));
+            LCEC_PIN_U32_SET(hal_data->modes_op_display, EC_READ_U8(ecrt_sdo_request_data(hal_data->modes_op_req)));
             ecrt_sdo_request_read(hal_data->modes_op_req);
         } else if (ms == EC_REQUEST_ERROR) {
             ecrt_sdo_request_read(hal_data->modes_op_req); // retry
@@ -1082,20 +1050,20 @@ static void lcec_danfoss_fc302_read(lcec_slave_t *slave, long period) {
     // Startup delay: let the stale 0x6502 mailbox response drain first
     if (hal_data->mon_startup > 0) {
         hal_data->mon_startup--;
-        *(hal_data->mon_sdo_busy) = 0;
+        LCEC_PIN_BIT_SET(hal_data->mon_sdo_busy, 0);
         return;
     }
     // Fire first request after startup delay
     if (!hal_data->mon_running) {
         ecrt_sdo_request_read(hal_data->mon[0].req);
         hal_data->mon_running  = 1;
-        *(hal_data->mon_sdo_busy) = 1;
+        LCEC_PIN_BIT_SET(hal_data->mon_sdo_busy, 1);
         return;
     }
     // Cooldown between requests
     if (hal_data->mon_cooldown > 0) {
         hal_data->mon_cooldown--;
-        *(hal_data->mon_sdo_busy) = 0;
+        LCEC_PIN_BIT_SET(hal_data->mon_sdo_busy, 0);
         return;
     }
     // Check current request state
@@ -1113,7 +1081,7 @@ static void lcec_danfoss_fc302_read(lcec_slave_t *slave, long period) {
                     case 2: val = (int16_t)EC_READ_U16(data); break;
                     default:val = (int32_t)EC_READ_U32(data); break;
                 }
-                *(m->pin_s32) = val;
+                LCEC_PIN_S32_SET(m->pin_s32, val);
             } else {
                 uint32_t val = 0;
                 switch (m->size) {
@@ -1121,21 +1089,21 @@ static void lcec_danfoss_fc302_read(lcec_slave_t *slave, long period) {
                     case 2: val = EC_READ_U16(data); break;
                     default:val = EC_READ_U32(data); break;
                 }
-                *(m->pin_u32) = val;
+                LCEC_PIN_U32_SET(m->pin_u32, val);
             }
             hal_data->mon_current  = (cur + 1) % hal_data->mon_count;
             hal_data->mon_cooldown = FC302_MON_COOLDOWN;
             ecrt_sdo_request_read(hal_data->mon[hal_data->mon_current].req);
-            *(hal_data->mon_sdo_busy) = 1;
+            LCEC_PIN_BIT_SET(hal_data->mon_sdo_busy, 1);
 
         } else if (state == EC_REQUEST_ERROR) {
             hal_data->mon_current  = (cur + 1) % hal_data->mon_count;
             hal_data->mon_cooldown = FC302_MON_COOLDOWN;
             ecrt_sdo_request_read(hal_data->mon[hal_data->mon_current].req);
-            *(hal_data->mon_sdo_busy) = 1;
+            LCEC_PIN_BIT_SET(hal_data->mon_sdo_busy, 1);
 
         } else {
-            *(hal_data->mon_sdo_busy) = (state == EC_REQUEST_BUSY) ? 1 : 0;
+            LCEC_PIN_BIT_SET(hal_data->mon_sdo_busy, (state == EC_REQUEST_BUSY) ? 1 : 0);
         }
     }
 }
@@ -1155,7 +1123,7 @@ static void lcec_danfoss_fc302_write(lcec_slave_t *slave, long period) {
     lcec_cia402_write_all(slave, hal_data->cia402);
 
     // Write VL target velocity to process data
-    uint8_t *pd = slave->master->process_data;
-    EC_WRITE_U16(&pd[hal_data->target_vl_os], (uint16_t)(int16_t)*(hal_data->target_vl));
+    uint8_t *pd = lcec_slave_pd(slave);
+    EC_WRITE_U16(&pd[hal_data->target_vl_os], (uint16_t)(int16_t)LCEC_PIN_S32_GET(hal_data->target_vl));
 
 }
