@@ -591,10 +591,11 @@ static int el7332_pin_new(int comp_id, hal_type_t type, hal_pin_dir_t dir,
   va_start(ap, fmt);
   vsnprintf(name, sizeof(name), fmt, ap);
   va_end(ap);
-  err = hal_pin_new(name, type, dir, ptr, comp_id);
+  (void)comp_id;
+  err = lcec_pin_newf(type, dir, ptr, "%s", name);  // works with the 2.9 and 2.10 HAL API
   if (err)
     rtapi_print_msg(RTAPI_MSG_ERR,
-      LCEC_MSG_PFX "hal_pin_new(%s) failed: %d\n", name, err);
+      LCEC_MSG_PFX "lcec_pin_newf(%s) failed: %d\n", name, err);
   return err;
 }
 

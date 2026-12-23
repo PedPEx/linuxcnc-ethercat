@@ -200,9 +200,7 @@ static int lcec_el6224_init(int comp_id, lcec_slave_t *slave) {
     for (port_idx = 0; port_idx < EL6224_NUM_PORTS; port_idx++) {
         snprintf(pin_name, sizeof(pin_name), "%s.%s.%s.port%d-active",
                  LCEC_MODULE_NAME, master->name, slave->name, port_idx + 1);
-        err = hal_pin_bit_new(pin_name, HAL_OUT,
-                              &hal_data->port_active[port_idx],
-                              comp_id);
+        err = lcec_pin_newf(HAL_BIT, HAL_OUT, (void **)&hal_data->port_active[port_idx], "%s", pin_name);
         if (err) return err;
         // Set static value immediately - will not change at runtime
         *hal_data->port_active[port_idx] =
@@ -212,15 +210,13 @@ static int lcec_el6224_init(int comp_id, lcec_slave_t *slave) {
     // all-ready: AND of ready across all active ports
     snprintf(pin_name, sizeof(pin_name), "%s.%s.%s.all-ready",
              LCEC_MODULE_NAME, master->name, slave->name);
-    err = hal_pin_bit_new(pin_name, HAL_OUT,
-                          &hal_data->all_ready, comp_id);
+    err = lcec_pin_newf(HAL_BIT, HAL_OUT, (void **)&hal_data->all_ready, "%s", pin_name);
     if (err) return err;
 
     // any-error: OR of error across all active ports
     snprintf(pin_name, sizeof(pin_name), "%s.%s.%s.any-error",
              LCEC_MODULE_NAME, master->name, slave->name);
-    err = hal_pin_bit_new(pin_name, HAL_OUT,
-                          &hal_data->any_error, comp_id);
+    err = lcec_pin_newf(HAL_BIT, HAL_OUT, (void **)&hal_data->any_error, "%s", pin_name);
     if (err) return err;
 
     // ── PDO sync-manager configuration ─────────────────────────────
