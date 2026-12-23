@@ -1,282 +1,218 @@
-/* lcec_el5021.c
- *
- * LinuxCNC EtherCAT (lcec) driver for Beckhoff EL5021 / EL5021-0090
- * SinCos Encoder Interface.
- *
- * Objects verified present on hardware (TwinCAT CoE-Online, ethercat sdos):
- *
- *  SM2 RxPDO 0x1600 – ENC Outputs (master → slave)           6 bytes
- *  ┌──────────────────────────────────────────────────────────────────┐
- *  │ Bit 0     │ 7000:01  Enable latch C                            │
- *  │ Bit 1     │ gap      (7000:02 undefined)                       │
- *  │ Bit 2     │ 7000:03  Set counter                               │
- *  │ Bits 3-15 │ gap      (7000:04..10 undefined, 13 bits)          │
- *  │ Bits16-47 │ 7000:11  Set counter value (UINT32)                │
- *  └──────────────────────────────────────────────────────────────────┘
- *
- *  SM3 TxPDO 0x1A00 – ENC Inputs (slave → master)           10 bytes
- *  FIXED mapping – Enable PDO Assign: no / Enable PDO Configuration: no
- *  Layout verified via dmesg (IgH master read from device):
- *  ┌──────────────────────────────────────────────────────────────────┐
- *  │ Bit  0    │ 6000:01  Latch C valid                             │
- *  │ Bit  1    │ gap      (6000:02)                                 │
- *  │ Bit  2    │ 6000:03  Set counter done                          │
- *  │ Bit  3    │ 6001:04  Frequency error  ← in 1A00, NOT 1A01!    │
- *  │ Bit  4    │ 6001:05  Amplitude error  ← in 1A00, NOT 1A01!    │
- *  │ Bits 5-9  │ gap      (5 bits)                                  │
- *  │ Bit 10    │ 6000:0B  Status of input C                        │
- *  │ Bits11-12 │ gap      (6000:0C..0D)                            │
- *  │ Bit 13    │ 6000:0E  Sync error                               │
- *  │ Bit 14    │ 6000:0F  TxPDO State                              │
- *  │ Bit 15    │ 6000:10  TxPDO Toggle                             │
- *  │ Bits16-47 │ 6000:11  Counter value (UINT32)                   │
- *  │ Bits48-79 │ 6000:12  Latch value   (UINT32)                   │
- *  └──────────────────────────────────────────────────────────────────┘
- *  NOTE: 0x1A01 does not exist on this HW revision.
- *
- * Startup SDOs (written before SAFEOP via lcec_write_sdo*, ALWAYS written
- * on every start, independent of the configured value):
- *   8000:01  Enable C reset          (modParam enableCReset,        def 0)
- *   8000:0E  Reversion of rotation   (modParam reversionOfRotation, def 0)
- *   8001:01  Enable frequency error  (modParam enableFrequencyError, def 1)
- *   8001:02  Enable amplitude error  (modParam enableAmplitudeError, def 1)
- *   8001:11  Analog resolution       (modParam analogResolution,     def 10)
- *
- *   The EL5021 retains its CoE settings (e.g. from a previous TwinCAT
- *   session), so the factory default can never be assumed. An earlier
- *   revision skipped the write when the configured value equalled the
- *   default; this left 8000:01 = 1 on all three terminals and caused a
- *   counter reset at every reference mark (following error during homing).
- *
- * Cyclic SDO reads (mailbox, via ec_sdo_request_t):
- *   A000:11  frequency error counter (UINT16)
- *   A000:12  amplitude error counter (UINT16)
- *
- * HAL pins (prefix: lcec.<master>.<slave>):
- *   Inputs  (HAL_OUT): enc.latch-c-valid  enc.set-counter-done
- *                      enc.status-input-c enc.sync-error
- *                      enc.txpdo-state    enc.txpdo-toggle
- *                      enc.counter-value  enc.latch-value
- *                      enc.pos            (scaled, signed float position)
- *                      enc.frequency-error enc.amplitude-error
- *                      enc.frequency-error-count enc.amplitude-error-count
- *   Outputs (HAL_IN):  enc.enable-latch-c enc.set-counter
- *                      enc.set-counter-value
- *
- *   Parameters (HAL_RW): enc.pos-scale  (float, counts per user unit)
- *
- * enc.pos is derived in read() from the raw UINT32 counter:
- *   pos = (int32_t)counter_value / pos_scale
- * The unsigned hardware counter is reinterpreted as a signed two's-complement
- * value first, so the position can cross the counter's zero point into the
- * negative range without a 2^32 jump.  This float output feeds
- * pid.<axis>.feedback and joint.<n>.motor-pos-fb directly, so no conv_* or
- * scale components are needed in the HAL file.  A negative pos-scale inverts
- * the counting direction.  The raw enc.counter-value (UINT32) is kept
- * unchanged for backward compatibility and diagnostics.
- */
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+/// @file
+/// @brief Driver for Beckhoff EL5021 / EL5021-0090 SinCos encoder terminal
+///
+/// Pins and modParams use the same names, types and directions as in
+/// lcec_ep5101.c ("EP5101") and lcec_el5101_32.c ("EL5101-32"), so the three
+/// devices are interchangeable by changing type= in ethercat-conf.xml. The
+/// index handling is identical, so the separate bec_enc_homing HAL component
+/// is no longer needed.
+///
+/// PDO layout (fixed: Enable PDO Assign: no, Enable PDO Configuration: no;
+/// verified on hardware via dmesg, 0x1A01 does not exist on this revision)
+///   0x1A00  bit   0      6000:01 Latch C valid
+///           bit   2      6000:03 Set counter done
+///           bit   3      6001:04 Frequency error
+///           bit   4      6001:05 Amplitude error
+///           bit  10      6000:0B Status of input C
+///           bit  13      6000:0E Sync error
+///           bit  14      6000:0F TxPDO State
+///           bit  15      6000:10 TxPDO Toggle
+///           bits 16..47  6000:11 Counter value (32 bit)
+///           bits 48..79  6000:12 Latch value   (32 bit)
+///   0x1600  bit   0      7000:01 Enable latch C
+///           bit   2      7000:03 Set counter
+///           bits 16..47  7000:11 Set counter value (32 bit)
+///
+/// Startup SDOs
+///   8000:01 enableCReset, 8000:0E reversionOfRotation,
+///   8001:01 enableFrequencyError, 8001:02 enableAmplitudeError,
+///   8001:11 analogResolution
+///   All of them are written on EVERY start, independent of the configured
+///   value. The terminal retains CoE values (e.g. from a TwinCAT session), so
+///   factory defaults can never be assumed: a retained 8000:01 = 1 once caused
+///   a counter reset at every reference mark and a following error.
+///
+/// Counter handling
+///   The 32-bit hardware counter is accumulated as signed deltas into a
+///   64-bit position, so enc-pos never jumps when the counter wraps.
+///   enc-pos starts at zero when the driver is loaded.
+///   enc-index-c-enable follows the LinuxCNC index-enable convention
+///   (joint.N.index-enable / spindle.N.index-enable): set it TRUE to arm the
+///   C-track latch; the driver resets enc-count/enc-pos to zero at the latched
+///   reference mark and clears the pin.
+///   Do NOT combine enc-index-c-enable with enableCReset: a hardware counter
+///   reset looks like a large position jump to the driver.
+///
+/// LinuxCNC configuration (same for EL5021, EP5101 and EL5101-32)
+///   HAL:
+///     setp lcec.m0.enc-y.enc-pos-scale [JOINT_1]ENCODER_SCALE
+///     net y-pos    lcec.m0.enc-y.enc-pos => joint.1.motor-pos-fb pid.y.feedback
+///     net y-idx-en joint.1.index-enable <=> lcec.m0.enc-y.enc-index-c-enable
+///     net y-idx-en => pid.y.index-enable
+///   INI:
+///     HOME_USE_INDEX              = YES
+///     HOME_INDEX_NO_ENCODER_RESET = NO
+///
+/// Differences to the EP5101 / EL5101-32 hardware
+///   - Pins without a counterpart on the EL5021 do not exist (external latch,
+///     gate, inputs A/B, open circuit per track, overflow/underflow,
+///     extrapolation stall, frequency, period). See the commented-out lines in
+///     the pin table; nets using them must be commented out in the HAL file.
+///   - enc-open-circuit carries the amplitude error (6001:05), which is also
+///     raised when no encoder is connected. enc-amplitude-error is the same bit.
+///   - modParams without a counterpart are accepted and ignored (info message).
+///   - Additional pins: enc-frequency-error, enc-amplitude-error and their
+///     counters. For interchangeable HAL files use enc-error, which is the
+///     summary of all encoder faults on every one of the three drivers.
+///   - enc-status-raw has a different bit layout.
+///   - <dcConf> in ethercat-conf.xml is specific to the terminal.
 
 #include "../lcec.h"
-#include "lcec_el5021.h"
 
 #ifndef ARRAY_SIZE
-#  define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 #endif
 
 /* ======================================================================
- * Defaults for the modParams (Beckhoff factory values). These are only
- * the values used when a modParam is absent from the XML; they are NOT
- * assumed to be the current state of the terminal.
+ * Device definition
+ * ====================================================================== */
+#define EL5021_PID        0x139D3052
+#define EL5021_0090_PID   0x139D9052   /* verify with: ethercat slaves -v */
+#define OBJ_SET           0x8000       /* ENC Settings        */
+#define OBJ_SET_SC        0x8001       /* ENC SinCos Settings */
+#define OBJ_DIAG          0xA000       /* ENC Diag data       */
+
+/* Consecutive failed diagnostic SDO reads before polling of that object
+ * is suspended for SDO_BACKOFF_INTERVALS read intervals. Failures are
+ * usually transient (e.g. "ethercat upload" from the command line sharing
+ * the mailbox), so polling is never stopped permanently. Only the first
+ * failure of a series is logged; a successful read re-arms the message.  */
+#define SDO_MAX_ERRORS         3
+#define SDO_BACKOFF_INTERVALS 60   /* 60 x 1 s at 1 kHz */
+
+/* Read diagnostic SDOs every N servo cycles (1000 @ 1 kHz = once per second). */
+#define SDO_READ_INTERVAL 1000
+
+/* ======================================================================
+ * Defaults (Beckhoff factory values) used when a modParam is absent.
+ * They are always written to the terminal, see file header.
  * ====================================================================== */
 #define DEF_ENABLE_C_RESET         0  /* 8000:01 */
 #define DEF_REVERSION_OF_ROTATION  0  /* 8000:0E */
-#define DEF_ENABLE_FREQ_ERROR      1  /* 8001:01 – factory default is ON */
-#define DEF_ENABLE_AMP_ERROR       1  /* 8001:02 – factory default is ON */
-#define DEF_ANALOG_RESOLUTION      10 /* 8001:11 – 10 bit, fmax=250kHz  */
-
-#define SDO_ERR_CNT_SIZE           2  /* A000:11/:12 are UINT16          */
-
-/* Read error counters every N servo cycles.
- * At 1 kHz servo thread: 1000 = once per second.  Adjust to taste.      */
-#define SDO_READ_INTERVAL          1000
+#define DEF_ENABLE_FREQ_ERROR      1  /* 8001:01 */
+#define DEF_ENABLE_AMP_ERROR       1  /* 8001:02 */
+#define DEF_ANALOG_RESOLUTION     10  /* 8001:11 10 bit, fmax = 250 kHz */
 
 /* ======================================================================
- * modParam descriptor table
+ * modParam IDs
  * ====================================================================== */
-const lcec_modparam_desc_t lcec_el5021_modparams[] = {
-  {"enableCReset",
-    LCEC_EL5021_MODPARAM_ENABLE_C_RESET,        MODPARAM_TYPE_BIT,
-    "false", "Enable counter reset via C input (8000:01)"},
-  {"reversionOfRotation",
-    LCEC_EL5021_MODPARAM_REVERSION_OF_ROTATION, MODPARAM_TYPE_BIT,
-    "false", "Reverse counting direction (8000:0E)"},
-  {"enableFrequencyError",
-    LCEC_EL5021_MODPARAM_ENABLE_FREQ_ERROR,     MODPARAM_TYPE_BIT,
-    "true",  "Enable frequency error detection, factory default ON (8001:01)"},
-  {"enableAmplitudeError",
-    LCEC_EL5021_MODPARAM_ENABLE_AMP_ERROR,      MODPARAM_TYPE_BIT,
-    "true",  "Enable amplitude error detection, factory default ON (8001:02)"},
-  {"analogResolution",
-    LCEC_EL5021_MODPARAM_ANALOG_RESOLUTION,     MODPARAM_TYPE_U32,
-    "10",    "Period resolution in bits, 10-bit -> fmax=250kHz (8001:11)"},
+enum {
+  MP_ENABLE_C_RESET = 0,
+  MP_REVERSION_OF_ROTATION,
+  MP_ENABLE_FREQ_ERROR,
+  MP_ENABLE_AMP_ERROR,
+  MP_ANALOG_RESOLUTION,
+  MP_IGNORED,               /* EP5101 / EL5101-32 settings, no counterpart */
+};
+
+#define IGNORED_DOC "Accepted for EP5101/EL5101-32 compatibility, no effect on EL5021"
+
+static const lcec_modparam_desc_t lcec_el5021_modparams[] = {
+  {"enableCReset",          MP_ENABLE_C_RESET,        MODPARAM_TYPE_BIT, "false",
+    "8000:01 Hardware counter reset via C input"},
+  {"reversionOfRotation",   MP_REVERSION_OF_ROTATION, MODPARAM_TYPE_BIT, "false",
+    "8000:0E Reverse counting direction"},
+  {"enableFrequencyError",  MP_ENABLE_FREQ_ERROR,     MODPARAM_TYPE_BIT, "true",
+    "8001:01 Frequency error detection"},
+  {"enableAmplitudeError",  MP_ENABLE_AMP_ERROR,      MODPARAM_TYPE_BIT, "true",
+    "8001:02 Amplitude error detection"},
+  {"analogResolution",      MP_ANALOG_RESOLUTION,     MODPARAM_TYPE_U32, "10",
+    "8001:11 Resolution per signal period in bits (10 bit: fmax = 250 kHz)"},
+  /* lcec aborts on unknown modParams, so the names of the other two drivers
+   * have to be known here to keep the XML interchangeable. */
+  {"enableFrequency",        MP_IGNORED, MODPARAM_TYPE_BIT, "false", IGNORED_DOC},
+  {"enablePeriod",           MP_IGNORED, MODPARAM_TYPE_BIT, "false", IGNORED_DOC},
+  {"enableExtReset",         MP_IGNORED, MODPARAM_TYPE_BIT, "false", IGNORED_DOC},
+  {"enableUpDown",           MP_IGNORED, MODPARAM_TYPE_BIT, "false", IGNORED_DOC},
+  {"gatePolarity",           MP_IGNORED, MODPARAM_TYPE_U32, "0", IGNORED_DOC},
+  {"disableFilter",          MP_IGNORED, MODPARAM_TYPE_BIT, "false", IGNORED_DOC},
+  {"enableMicroInc",         MP_IGNORED, MODPARAM_TYPE_BIT, "false", IGNORED_DOC},
+  {"openCircuitDetection",   MP_IGNORED, MODPARAM_TYPE_BIT, "false", IGNORED_DOC},
+  {"openCircuitDetectionC",  MP_IGNORED, MODPARAM_TYPE_BIT, "false", IGNORED_DOC},
+  {"extResetPolarity",       MP_IGNORED, MODPARAM_TYPE_BIT, "true", IGNORED_DOC},
+  {"freqWindow",             MP_IGNORED, MODPARAM_TYPE_U32, "10000", IGNORED_DOC},
+  {"freqScaling",            MP_IGNORED, MODPARAM_TYPE_U32, "100", IGNORED_DOC},
+  {"periodScaling",          MP_IGNORED, MODPARAM_TYPE_U32, "100", IGNORED_DOC},
+  {"freqResolution",         MP_IGNORED, MODPARAM_TYPE_U32, "100", IGNORED_DOC},
+  {"periodResolution",       MP_IGNORED, MODPARAM_TYPE_U32, "100", IGNORED_DOC},
+  {"freqWaitTime",           MP_IGNORED, MODPARAM_TYPE_U32, "1600", IGNORED_DOC},
   {NULL},
 };
 
-/* ======================================================================
- * Forward declarations
- * ====================================================================== */
+static int lcec_el5021_init(int comp_id, lcec_slave_t *slave);
 static void lcec_el5021_read(lcec_slave_t *slave, long period);
 static void lcec_el5021_write(lcec_slave_t *slave, long period);
 
-/* ======================================================================
- * Type registration
- * ====================================================================== */
 static lcec_typelist_t types[] = {
-  {"EL5021",      LCEC_EL5021_VID, LCEC_EL5021_PID,      0, NULL,
+  {"EL5021",      LCEC_BECKHOFF_VID, EL5021_PID,      0, NULL,
     lcec_el5021_init, lcec_el5021_modparams},
-  {"EL5021-0090", LCEC_EL5021_VID, LCEC_EL5021_0090_PID, 0, NULL,
+  {"EL5021-0090", LCEC_BECKHOFF_VID, EL5021_0090_PID, 0, NULL,
     lcec_el5021_init, lcec_el5021_modparams},
   {NULL},
 };
 ADD_TYPES(types);
 
 /* ======================================================================
- * HAL data structure
+ * Status word (0x1A00 bits 0..15) and control word (0x1600 bits 0..15)
  * ====================================================================== */
-typedef struct {
+#define STS_LATCH_C_VALID    (1u <<  0)  /* 6000:01 */
+#define STS_SET_CNT_DONE     (1u <<  2)  /* 6000:03 */
+#define STS_FREQ_ERROR       (1u <<  3)  /* 6001:04 */
+#define STS_AMP_ERROR        (1u <<  4)  /* 6001:05 */
+#define STS_INPUT_C          (1u << 10)  /* 6000:0B */
+#define STS_SYNC_ERROR       (1u << 13)  /* 6000:0E */
+#define STS_TXPDO_STATE      (1u << 14)  /* 6000:0F */
+#define STS_TXPDO_TOGGLE     (1u << 15)  /* 6000:10 */
 
-  /* TxPDO 0x1A00: all entries (6001:04+05 embedded here) */
-  unsigned int latch_c_valid_os;       unsigned int latch_c_valid_bp;
-  unsigned int set_counter_done_os;    unsigned int set_counter_done_bp;
-  unsigned int status_input_c_os;      unsigned int status_input_c_bp;
-  unsigned int sync_error_os;          unsigned int sync_error_bp;
-  unsigned int txpdo_state_os;         unsigned int txpdo_state_bp;
-  unsigned int txpdo_toggle_os;        unsigned int txpdo_toggle_bp;
-  unsigned int counter_value_os;       /* UINT32 */
-  unsigned int latch_value_os;         /* UINT32 */
-
-  /* (6001:04 and 6001:05 registered above as part of 0x1A00) */
-  unsigned int frequency_error_os;     unsigned int frequency_error_bp;
-  unsigned int amplitude_error_os;     unsigned int amplitude_error_bp;
-
-  /* RxPDO 0x1600: 7000:xx ENC Outputs */
-  unsigned int enable_latch_c_os;      unsigned int enable_latch_c_bp;
-  unsigned int set_counter_os;         unsigned int set_counter_bp;
-  unsigned int set_counter_value_os;   /* UINT32 */
-
-  /* Cyclic SDO requests: A000:11 / A000:12 */
-  ec_sdo_request_t *sdo_freq_err_cnt;
-  ec_sdo_request_t *sdo_amp_err_cnt;
-  unsigned int      sdo_read_timer;  /**< throttle counter for SDO reads    */
-
-  /* HAL input pins (device → LinuxCNC) */
-  hal_bit_t *latch_c_valid;       /*!< 6000:01 counter latched via C input   */
-  hal_bit_t *set_counter_done;    /*!< 6000:03 counter preset executed        */
-  hal_bit_t *status_input_c;      /*!< 6000:0B physical state of C input      */
-  hal_bit_t *sync_error;          /*!< 6000:0E DC sync error                  */
-  hal_bit_t *txpdo_state;         /*!< 6000:0F TRUE on freq/amplitude error   */
-  hal_bit_t *txpdo_toggle;        /*!< 6000:10 toggles on each PDO update     */
-  hal_u32_t *counter_value;       /*!< 6000:11 encoder counter (32-bit)       */
-  hal_u32_t *latch_value;         /*!< 6000:12 latched counter value          */
-  hal_float_t *pos;               /*!< derived: (s32)counter_value / pos_scale */
-  hal_bit_t *frequency_error;     /*!< 6001:04 fmax exceeded                  */
-  hal_bit_t *amplitude_error;     /*!< 6001:05 SinCos amplitude too low       */
-  hal_u32_t *frequency_error_cnt; /*!< A000:11 cumulative freq error count    */
-  hal_u32_t *amplitude_error_cnt; /*!< A000:12 cumulative amp error count     */
-
-  /* HAL output pins (LinuxCNC → device) */
-  hal_bit_t *enable_latch_c;      /*!< 7000:01 arm C-input latch              */
-  hal_bit_t *set_counter;         /*!< 7000:03 trigger counter preset         */
-  hal_u32_t *set_counter_value;   /*!< 7000:11 preset target value            */
-
-  /* HAL parameters (stored by value, not as pointer) */
-  hal_float_t *pos_scale;          /*!< counts per user unit for enc.pos; def 1.0 */
-
-} lcec_el5021_data_t;
+#define CTRL_ENA_LATCH_C     (1u << 0)   /* 7000:01 */
+#define CTRL_SET_COUNTER     (1u << 2)   /* 7000:03 */
 
 /* ======================================================================
- * HAL pin descriptor table
+ * Fixed PDO mappings, read from the terminal. They must match the device bit
+ * for bit, otherwise lcec computes wrong offsets.
  * ====================================================================== */
-static const lcec_pindesc_t slave_pins[] = {
-  {HAL_BIT, HAL_OUT, offsetof(lcec_el5021_data_t, latch_c_valid),
-    "%s.%s.%s.enc.latch-c-valid"},
-  {HAL_BIT, HAL_OUT, offsetof(lcec_el5021_data_t, set_counter_done),
-    "%s.%s.%s.enc.set-counter-done"},
-  {HAL_BIT, HAL_OUT, offsetof(lcec_el5021_data_t, status_input_c),
-    "%s.%s.%s.enc.status-input-c"},
-  {HAL_BIT, HAL_OUT, offsetof(lcec_el5021_data_t, sync_error),
-    "%s.%s.%s.enc.sync-error"},
-  {HAL_BIT, HAL_OUT, offsetof(lcec_el5021_data_t, txpdo_state),
-    "%s.%s.%s.enc.txpdo-state"},
-  {HAL_BIT, HAL_OUT, offsetof(lcec_el5021_data_t, txpdo_toggle),
-    "%s.%s.%s.enc.txpdo-toggle"},
-  {HAL_U32, HAL_OUT, offsetof(lcec_el5021_data_t, counter_value),
-    "%s.%s.%s.enc.counter-value"},
-  {HAL_U32, HAL_OUT, offsetof(lcec_el5021_data_t, latch_value),
-    "%s.%s.%s.enc.latch-value"},
-  {HAL_FLOAT, HAL_OUT, offsetof(lcec_el5021_data_t, pos),
-    "%s.%s.%s.enc.pos"},
-  {HAL_FLOAT, HAL_IO, offsetof(lcec_el5021_data_t, pos_scale),
-    "%s.%s.%s.enc.pos-scale"},
-  {HAL_BIT, HAL_OUT, offsetof(lcec_el5021_data_t, frequency_error),
-    "%s.%s.%s.enc.frequency-error"},
-  {HAL_BIT, HAL_OUT, offsetof(lcec_el5021_data_t, amplitude_error),
-    "%s.%s.%s.enc.amplitude-error"},
-  {HAL_U32, HAL_OUT, offsetof(lcec_el5021_data_t, frequency_error_cnt),
-    "%s.%s.%s.enc.frequency-error-count"},
-  {HAL_U32, HAL_OUT, offsetof(lcec_el5021_data_t, amplitude_error_cnt),
-    "%s.%s.%s.enc.amplitude-error-count"},
-  {HAL_BIT, HAL_IN,  offsetof(lcec_el5021_data_t, enable_latch_c),
-    "%s.%s.%s.enc.enable-latch-c"},
-  {HAL_BIT, HAL_IN,  offsetof(lcec_el5021_data_t, set_counter),
-    "%s.%s.%s.enc.set-counter"},
-  {HAL_U32, HAL_IN,  offsetof(lcec_el5021_data_t, set_counter_value),
-    "%s.%s.%s.enc.set-counter-value"},
-  {HAL_TYPE_UNSPECIFIED, HAL_DIR_UNSPECIFIED, -1, NULL},
+static ec_pdo_entry_info_t lcec_el5021_in_entries[] = {   /* 0x1A00 */
+  {0x6000, 0x01,  1},  /* Latch C valid               */
+  {0x0000, 0x00,  1},  /* gap                         */
+  {0x6000, 0x03,  1},  /* Set counter done            */
+  {0x6001, 0x04,  1},  /* Frequency error             */
+  {0x6001, 0x05,  1},  /* Amplitude error             */
+  {0x0000, 0x00,  5},  /* gap                         */
+  {0x6000, 0x0B,  1},  /* Status of input C           */
+  {0x0000, 0x00,  2},  /* gap                         */
+  {0x6000, 0x0E,  1},  /* Sync error                  */
+  {0x6000, 0x0F,  1},  /* TxPDO State                 */
+  {0x6000, 0x10,  1},  /* TxPDO Toggle                */
+  {0x6000, 0x11, 32},  /* Counter value               */
+  {0x6000, 0x12, 32},  /* Latch value                 */
 };
 
-/* ======================================================================
- * PDO entry arrays
- * ====================================================================== */
-
-/* TxPDO 0x1A00: complete fixed mapping as read from device (10 bytes).
- * 6001:04 and 6001:05 are embedded here at bits 3+4 – 0x1A01 does NOT exist.
- * Layout confirmed: dmesg "Currently mapped PDO entries" output.            */
-static ec_pdo_entry_info_t lcec_el5021_in_entries[] = {
-  {0x6000, 0x01,  1},  /* bit  0: Latch C valid                            */
-  {0x0000, 0x00,  1},  /* bit  1: gap (6000:02 undefined)                  */
-  {0x6000, 0x03,  1},  /* bit  2: Set counter done                         */
-  {0x6001, 0x04,  1},  /* bit  3: Frequency error  (embedded in 0x1A00)    */
-  {0x6001, 0x05,  1},  /* bit  4: Amplitude error  (embedded in 0x1A00)    */
-  {0x0000, 0x00,  5},  /* bits 5-9: gap                                    */
-  {0x6000, 0x0B,  1},  /* bit 10: Status of input C                        */
-  {0x0000, 0x00,  2},  /* bits11-12: gap (6000:0C..0D undefined)           */
-  {0x6000, 0x0E,  1},  /* bit 13: Sync error                               */
-  {0x6000, 0x0F,  1},  /* bit 14: TxPDO State                              */
-  {0x6000, 0x10,  1},  /* bit 15: TxPDO Toggle                             */
-  {0x6000, 0x11, 32},  /* bits16-47: Counter value (UINT32)                */
-  {0x6000, 0x12, 32},  /* bits48-79: Latch value   (UINT32)                */
+static ec_pdo_entry_info_t lcec_el5021_out_entries[] = {  /* 0x1600 */
+  {0x7000, 0x01,  1},  /* Enable latch C              */
+  {0x0000, 0x00,  1},  /* gap                         */
+  {0x7000, 0x03,  1},  /* Set counter                 */
+  {0x0000, 0x00, 13},  /* gap                         */
+  {0x7000, 0x11, 32},  /* Set counter value           */
 };
 
-/* RxPDO 0x1600: ENC Outputs to 7000 – 6 bytes                            */
-static ec_pdo_entry_info_t lcec_el5021_out_7000_entries[] = {
-  {0x7000, 0x01,  1},  /* Enable latch C                                  */
-  {0x0000, 0x00,  1},  /* gap: 7000:02 undefined                          */
-  {0x7000, 0x03,  1},  /* Set counter                                     */
-  {0x0000, 0x00, 13},  /* gap: 7000:04..10 undefined (13 bits)            */
-  {0x7000, 0x11, 32},  /* Set counter value (UINT32)                      */
-};
-
-/* ======================================================================
- * PDO info and sync manager configuration
- * ====================================================================== */
 static ec_pdo_info_t lcec_el5021_pdos_in[] = {
   {0x1A00, ARRAY_SIZE(lcec_el5021_in_entries), lcec_el5021_in_entries},
-  /* 0x1A01 does not exist on this HW revision */
 };
 
 static ec_pdo_info_t lcec_el5021_pdos_out[] = {
-  {0x1600, ARRAY_SIZE(lcec_el5021_out_7000_entries), lcec_el5021_out_7000_entries},
+  {0x1600, ARRAY_SIZE(lcec_el5021_out_entries), lcec_el5021_out_entries},
 };
 
 static ec_sync_info_t lcec_el5021_syncs[] = {
@@ -288,20 +224,188 @@ static ec_sync_info_t lcec_el5021_syncs[] = {
 };
 
 /* ======================================================================
- * lcec_el5021_init()
+ * HAL data
  * ====================================================================== */
-int lcec_el5021_init(int comp_id, lcec_slave_t *slave) {
+typedef struct {
+  /* HAL pins: control (IO / IN) */
+  hal_bit_t *ena_latch_c;        /* enc-index-c-enable        IO */
+  hal_bit_t *reset;              /* enc-reset                 IN */
+  hal_bit_t *set_raw_count;      /* enc-set-raw-count         IO */
+  hal_s32_t *set_raw_count_val;  /* enc-set-raw-count-val     IN */
+  hal_float_t *pos_scale;        /* enc-pos-scale             IO */
+
+  /* HAL pins: status bits */
+  hal_bit_t *latch_c_valid;
+  hal_bit_t *set_cnt_done;
+  hal_bit_t *open_circuit;       /* 6001:05, same bit as amplitude_error */
+  hal_bit_t *input_c;
+  hal_bit_t *sync_error;
+  hal_bit_t *txpdo_state;
+  hal_bit_t *txpdo_toggle;
+  hal_bit_t *error;              /* summary: frequency | amplitude | txpdo state | sync error */
+
+  /* HAL pins: EL5021 only */
+  hal_bit_t *frequency_error;      /* 6001:04 */
+  hal_bit_t *amplitude_error;      /* 6001:05 */
+  hal_u32_t *frequency_error_cnt;  /* A000:11 */
+  hal_u32_t *amplitude_error_cnt;  /* A000:12 */
+
+  /* HAL pins: values */
+  hal_u32_t *status_raw;
+  hal_s32_t *raw_count;
+  hal_s32_t *raw_latch;
+  hal_s32_t *count;
+  hal_float_t *pos;
+  hal_float_t *velocity;         /* signed, units/s, filtered            */
+  hal_float_t *velocity_tc;      /* IO: filter time constant [s]         */
+
+  /* PDO offsets */
+  unsigned int status_os, status_bp;
+  unsigned int count_os;
+  unsigned int latch_os;
+  unsigned int ctrl_os, ctrl_bp;
+  unsigned int setval_os;
+
+  /* Diagnostic SDO requests A000:11 / A000:12 */
+  ec_sdo_request_t *sdo_diag[2];
+  unsigned int      sdo_err_cnt[2];
+  unsigned int      sdo_backoff[2];
+  int               sdo_quiet[2];
+  unsigned int      sdo_read_timer;
+
+  /* Velocity estimation (independent of latch/reset handling) */
+  uint32_t vel_last_raw;
+  int      vel_valid;
+  double   vel_filt;
+
+  /* Latch handshake: after a latch was taken, the enable bit is held low
+   * until the terminal has cleared its "latch valid" flag, so a re-armed
+   * latch can never pick up a stale latch value.                          */
+  int      latch_c_block;
+
+  /* Internal state */
+  uint32_t last_raw;
+  int64_t  accum;
+  int      do_init;
+  int      last_operational;
+  int      layout_checked;
+  double   scale;
+  double   old_scale;
+} lcec_el5021_data_t;
+
+/* Lines commented out are EP5101 / EL5101-32 pins that do not exist on the
+ * EL5021. Nets using them have to be commented out in the HAL file as well. */
+static const lcec_pindesc_t slave_pins[] = {
+  /* control */
+  {HAL_BIT,   HAL_IO,  offsetof(lcec_el5021_data_t, ena_latch_c),       "%s.%s.%s.enc-index-c-enable"},
+  /* {HAL_BIT,   HAL_IO,  offsetof(lcec_el5021_data_t, ena_latch_ext_pos), "%s.%s.%s.enc-index-ext-pos-enable"}, */
+  /* {HAL_BIT,   HAL_IO,  offsetof(lcec_el5021_data_t, ena_latch_ext_neg), "%s.%s.%s.enc-index-ext-neg-enable"}, */
+  {HAL_BIT,   HAL_IN,  offsetof(lcec_el5021_data_t, reset),             "%s.%s.%s.enc-reset"},
+  {HAL_BIT,   HAL_IO,  offsetof(lcec_el5021_data_t, set_raw_count),     "%s.%s.%s.enc-set-raw-count"},
+  {HAL_S32,   HAL_IN,  offsetof(lcec_el5021_data_t, set_raw_count_val), "%s.%s.%s.enc-set-raw-count-val"},
+  {HAL_FLOAT, HAL_IO,  offsetof(lcec_el5021_data_t, pos_scale),         "%s.%s.%s.enc-pos-scale"},
+  /* status bits */
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, latch_c_valid),     "%s.%s.%s.enc-latch-c-valid"},
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, latch_ext_valid),   "%s.%s.%s.enc-latch-ext-valid"}, */
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, set_cnt_done),      "%s.%s.%s.enc-set-count-done"},
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, underflow),         "%s.%s.%s.enc-underflow"}, */
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, overflow),          "%s.%s.%s.enc-overflow"}, */
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, inext),             "%s.%s.%s.enc-inext"}, */
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, open_circuit),      "%s.%s.%s.enc-open-circuit"},
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, extrap_stall),      "%s.%s.%s.enc-extrap-stall"}, */
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, input_a),           "%s.%s.%s.enc-input-a"}, */
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, input_b),           "%s.%s.%s.enc-input-b"}, */
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, input_c),           "%s.%s.%s.enc-input-c"},
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, input_gate),        "%s.%s.%s.enc-input-gate"}, */
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, ext_latch_status),  "%s.%s.%s.enc-ext-latch-status"}, */
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, sync_error),        "%s.%s.%s.enc-sync-error"},
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, txpdo_state),       "%s.%s.%s.enc-txpdo-state"},
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, txpdo_toggle),      "%s.%s.%s.enc-txpdo-toggle"},
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, error),             "%s.%s.%s.enc-error"},
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, open_circuit_a),    "%s.%s.%s.enc-open-circuit-a"}, */
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, open_circuit_b),    "%s.%s.%s.enc-open-circuit-b"}, */
+  /* {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, open_circuit_c),    "%s.%s.%s.enc-open-circuit-c"}, */
+  /* EL5021 only */
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, frequency_error),     "%s.%s.%s.enc-frequency-error"},
+  {HAL_BIT,   HAL_OUT, offsetof(lcec_el5021_data_t, amplitude_error),     "%s.%s.%s.enc-amplitude-error"},
+  {HAL_U32,   HAL_OUT, offsetof(lcec_el5021_data_t, frequency_error_cnt), "%s.%s.%s.enc-frequency-error-count"},
+  {HAL_U32,   HAL_OUT, offsetof(lcec_el5021_data_t, amplitude_error_cnt), "%s.%s.%s.enc-amplitude-error-count"},
+  /* values */
+  {HAL_U32,   HAL_OUT, offsetof(lcec_el5021_data_t, status_raw),        "%s.%s.%s.enc-status-raw"},
+  {HAL_S32,   HAL_OUT, offsetof(lcec_el5021_data_t, raw_count),         "%s.%s.%s.enc-raw-count"},
+  {HAL_S32,   HAL_OUT, offsetof(lcec_el5021_data_t, raw_latch),         "%s.%s.%s.enc-raw-latch"},
+  {HAL_S32,   HAL_OUT, offsetof(lcec_el5021_data_t, count),             "%s.%s.%s.enc-count"},
+  {HAL_FLOAT, HAL_OUT, offsetof(lcec_el5021_data_t, pos),               "%s.%s.%s.enc-pos"},
+  {HAL_FLOAT, HAL_OUT, offsetof(lcec_el5021_data_t, velocity),          "%s.%s.%s.enc-velocity"},
+  {HAL_FLOAT, HAL_IO,  offsetof(lcec_el5021_data_t, velocity_tc),       "%s.%s.%s.enc-velocity-tc"},
+  /* {HAL_U32,   HAL_OUT, offsetof(lcec_el5021_data_t, raw_frequency),     "%s.%s.%s.enc-raw-freq"}, */
+  /* {HAL_FLOAT, HAL_OUT, offsetof(lcec_el5021_data_t, frequency),         "%s.%s.%s.enc-frequency"}, */
+  /* {HAL_U32,   HAL_OUT, offsetof(lcec_el5021_data_t, raw_period),        "%s.%s.%s.enc-raw-period"}, */
+  /* {HAL_FLOAT, HAL_OUT, offsetof(lcec_el5021_data_t, period),            "%s.%s.%s.enc-period"}, */
+  {HAL_TYPE_UNSPECIFIED, HAL_DIR_UNSPECIFIED, -1, NULL},
+};
+
+/* ======================================================================
+ * Helpers
+ * ====================================================================== */
+static void lcec_el5021_write8(lcec_slave_t *slave, uint16_t idx, uint8_t sidx, uint8_t val, const char *name) {
+  if (lcec_write_sdo8(slave, idx, sidx, val) != 0) {
+    rtapi_print_msg(RTAPI_MSG_WARN,
+      LCEC_MSG_PFX "slave %s.%s: SDO 0x%04X:%02X (%s) write failed\n",
+      slave->master->name, slave->name, idx, sidx, name);
+  }
+}
+
+/* Poll one diagnostic SDO request (UINT16) and re-trigger it.
+ * Returns the number of read intervals to skip (0 = keep polling).       */
+static unsigned int lcec_el5021_poll_sdo(lcec_slave_t *slave, ec_sdo_request_t *req,
+                                hal_u32_t *pin, uint8_t sidx,
+                                unsigned int *err_cnt, int *quiet) {
+  switch (ecrt_sdo_request_state(req)) {
+    case EC_REQUEST_SUCCESS:
+      *pin = EC_READ_U16(ecrt_sdo_request_data(req));
+      *err_cnt = 0;
+      *quiet   = 0;
+      ecrt_sdo_request_read(req);
+      break;
+    case EC_REQUEST_UNUSED:
+      ecrt_sdo_request_read(req);
+      break;
+    case EC_REQUEST_BUSY:
+      break;
+    case EC_REQUEST_ERROR:
+      if (!*quiet) {
+        rtapi_print_msg(RTAPI_MSG_WARN,
+          LCEC_MSG_PFX "SDO read failed on 0x%04X:%02X for slave %s.%s - retrying\n",
+          OBJ_DIAG, sidx, slave->master->name, slave->name);
+        *quiet = 1;
+      }
+      ecrt_sdo_request_read(req);
+      if (++(*err_cnt) >= SDO_MAX_ERRORS) {
+        *err_cnt = 0;
+        return SDO_BACKOFF_INTERVALS;
+      }
+      break;
+  }
+  return 0;
+}
+
+/* ======================================================================
+ * Init
+ * ====================================================================== */
+static int lcec_el5021_init(int comp_id, lcec_slave_t *slave) {
   lcec_master_t *master = slave->master;
   lcec_el5021_data_t *hal_data;
   lcec_slave_modparam_t *p;
-  int err;
+  int err, i;
 
-  /* Settings with defaults – overridden by XML modParams                  */
-  uint8_t cfg_enable_c_reset        = DEF_ENABLE_C_RESET;
-  uint8_t cfg_reversion_of_rotation = DEF_REVERSION_OF_ROTATION;
-  uint8_t cfg_enable_freq_error     = DEF_ENABLE_FREQ_ERROR;
-  uint8_t cfg_enable_amp_error      = DEF_ENABLE_AMP_ERROR;
-  uint8_t cfg_analog_resolution     = DEF_ANALOG_RESOLUTION;
+  /* Settings with defaults, overridden by XML modParams */
+  int cfg_c_reset    = DEF_ENABLE_C_RESET;
+  int cfg_reversion  = DEF_REVERSION_OF_ROTATION;
+  int cfg_freq_error = DEF_ENABLE_FREQ_ERROR;
+  int cfg_amp_error  = DEF_ENABLE_AMP_ERROR;
+  int cfg_resolution = DEF_ANALOG_RESOLUTION;
+  int ignored        = 0;
 
   slave->proc_read  = lcec_el5021_read;
   slave->proc_write = lcec_el5021_write;
@@ -310,51 +414,15 @@ int lcec_el5021_init(int comp_id, lcec_slave_t *slave) {
   slave->hal_data  = hal_data;
   slave->sync_info = lcec_el5021_syncs;
 
-  /* --- PDO entry registration --- */
-
-  /* TxPDO 0x1A00: all entries (6001:04+05 embedded here) */
-  lcec_pdo_init(slave, 0x6000, 0x01, &hal_data->latch_c_valid_os,    &hal_data->latch_c_valid_bp);
-  lcec_pdo_init(slave, 0x6000, 0x03, &hal_data->set_counter_done_os, &hal_data->set_counter_done_bp);
-  lcec_pdo_init(slave, 0x6000, 0x0B, &hal_data->status_input_c_os,   &hal_data->status_input_c_bp);
-  lcec_pdo_init(slave, 0x6000, 0x0E, &hal_data->sync_error_os,       &hal_data->sync_error_bp);
-  lcec_pdo_init(slave, 0x6000, 0x0F, &hal_data->txpdo_state_os,      &hal_data->txpdo_state_bp);
-  lcec_pdo_init(slave, 0x6000, 0x10, &hal_data->txpdo_toggle_os,     &hal_data->txpdo_toggle_bp);
-  lcec_pdo_init(slave, 0x6000, 0x11, &hal_data->counter_value_os,    NULL);
-  lcec_pdo_init(slave, 0x6000, 0x12, &hal_data->latch_value_os,      NULL);
-
-  /* (6001:04 and 6001:05 registered above as part of 0x1A00) */
-  lcec_pdo_init(slave, 0x6001, 0x04, &hal_data->frequency_error_os,  &hal_data->frequency_error_bp);
-  lcec_pdo_init(slave, 0x6001, 0x05, &hal_data->amplitude_error_os,  &hal_data->amplitude_error_bp);
-
-  /* RxPDO 0x1600: 7000:xx */
-  lcec_pdo_init(slave, 0x7000, 0x01, &hal_data->enable_latch_c_os,   &hal_data->enable_latch_c_bp);
-  lcec_pdo_init(slave, 0x7000, 0x03, &hal_data->set_counter_os,      &hal_data->set_counter_bp);
-  lcec_pdo_init(slave, 0x7000, 0x11, &hal_data->set_counter_value_os, NULL);
-
-  /* --- HAL pins --- */
-  if ((err = lcec_pin_newf_list(hal_data, slave_pins,
-        LCEC_MODULE_NAME, master->name, slave->name)) != 0) {
-    return err;
-  }
-
-  /* Default scale of 1.0 -> enc.pos reports raw signed counts until the HAL
-   * sets a real value (setp lcec.<m>.<s>.enc.pos-scale ...).  hal_malloc()
-   * memory is not guaranteed zeroed, so this initialisation is required.    */
-  *(hal_data->pos_scale) = 1.0;
-
-  /* --- Collect modParam overrides --- */
+  /* --- Collect modParams --- */
   for (p = slave->modparams; p != NULL && p->id >= 0; p++) {
     switch (p->id) {
-      case LCEC_EL5021_MODPARAM_ENABLE_C_RESET:
-        cfg_enable_c_reset        = p->value.bit ? 1 : 0;  break;
-      case LCEC_EL5021_MODPARAM_REVERSION_OF_ROTATION:
-        cfg_reversion_of_rotation = p->value.bit ? 1 : 0;  break;
-      case LCEC_EL5021_MODPARAM_ENABLE_FREQ_ERROR:
-        cfg_enable_freq_error     = p->value.bit ? 1 : 0;  break;
-      case LCEC_EL5021_MODPARAM_ENABLE_AMP_ERROR:
-        cfg_enable_amp_error      = p->value.bit ? 1 : 0;  break;
-      case LCEC_EL5021_MODPARAM_ANALOG_RESOLUTION:
-        cfg_analog_resolution     = (uint8_t)(p->value.u32 & 0xFF); break;
+      case MP_ENABLE_C_RESET:        cfg_c_reset    = p->value.bit ? 1 : 0; break;
+      case MP_REVERSION_OF_ROTATION: cfg_reversion  = p->value.bit ? 1 : 0; break;
+      case MP_ENABLE_FREQ_ERROR:     cfg_freq_error = p->value.bit ? 1 : 0; break;
+      case MP_ENABLE_AMP_ERROR:      cfg_amp_error  = p->value.bit ? 1 : 0; break;
+      case MP_ANALOG_RESOLUTION:     cfg_resolution = (int)(p->value.u32 & 0xFF); break;
+      case MP_IGNORED:               ignored++; break;
       default:
         rtapi_print_msg(RTAPI_MSG_WARN,
           LCEC_MSG_PFX "unknown modParam id %d for slave %s.%s\n",
@@ -363,160 +431,211 @@ int lcec_el5021_init(int comp_id, lcec_slave_t *slave) {
     }
   }
 
-  /* --- Write 8000:xx / 8001:xx ENC settings ------------------------------
-   *
-   * All settings are written unconditionally on every start. The CoE values
-   * of the EL5021 are retained in the terminal (e.g. from a previous TwinCAT
-   * session), so the factory default can never be assumed. Skipping the
-   * write when the configured value equalled the default left 8000:01 = 1
-   * on all three terminals and caused a counter reset at every reference
-   * mark. Failures are reported but non-fatal.                              */
-
-  /* 8000:01  Enable C reset (BOOLEAN) */
-  if (lcec_write_sdo8(slave, 0x8000, 0x01, cfg_enable_c_reset) != 0)
-    rtapi_print_msg(RTAPI_MSG_WARN,
-      LCEC_MSG_PFX "slave %s.%s: SDO 0x8000:01 (enableCReset) write failed\n",
-      master->name, slave->name);
-
-  /* 8000:0E  Reversion of rotation (BOOLEAN) */
-  if (lcec_write_sdo8(slave, 0x8000, 0x0E, cfg_reversion_of_rotation) != 0)
-    rtapi_print_msg(RTAPI_MSG_WARN,
-      LCEC_MSG_PFX "slave %s.%s: SDO 0x8000:0E (reversionOfRotation) write failed\n",
-      master->name, slave->name);
-
-  /* 8001:01  Enable frequency error (BOOLEAN) */
-  if (lcec_write_sdo8(slave, 0x8001, 0x01, cfg_enable_freq_error) != 0)
-    rtapi_print_msg(RTAPI_MSG_WARN,
-      LCEC_MSG_PFX "slave %s.%s: SDO 0x8001:01 (enableFrequencyError) write failed\n",
-      master->name, slave->name);
-
-  /* 8001:02  Enable amplitude error (BOOLEAN) */
-  if (lcec_write_sdo8(slave, 0x8001, 0x02, cfg_enable_amp_error) != 0)
-    rtapi_print_msg(RTAPI_MSG_WARN,
-      LCEC_MSG_PFX "slave %s.%s: SDO 0x8001:02 (enableAmplitudeError) write failed\n",
-      master->name, slave->name);
-
-  /* 8001:11  Analog resolution in bits (UINT8) */
-  if (lcec_write_sdo8(slave, 0x8001, 0x11, cfg_analog_resolution) != 0)
-    rtapi_print_msg(RTAPI_MSG_WARN,
-      LCEC_MSG_PFX "slave %s.%s: SDO 0x8001:11 (analogResolution) write failed\n",
-      master->name, slave->name);
-
-  /* --- Cyclic SDO read requests for A000:11 / A000:12 error counters --- */
-  if (!(hal_data->sdo_freq_err_cnt = ecrt_slave_config_create_sdo_request(
-        slave->config, 0xA000, 0x11, SDO_ERR_CNT_SIZE))) {
-    rtapi_print_msg(RTAPI_MSG_ERR,
-      LCEC_MSG_PFX "ecrt_slave_config_create_sdo_request(0xA000:11) failed "
-      "for slave %s.%s\n", master->name, slave->name);
-    return -EIO;
+  if (ignored) {
+    rtapi_print_msg(RTAPI_MSG_INFO,
+      LCEC_MSG_PFX "slave %s.%s: %d modParam(s) without effect on EL5021 ignored\n",
+      master->name, slave->name, ignored);
   }
-  ecrt_sdo_request_timeout(hal_data->sdo_freq_err_cnt, 500);
 
-  if (!(hal_data->sdo_amp_err_cnt = ecrt_slave_config_create_sdo_request(
-        slave->config, 0xA000, 0x12, SDO_ERR_CNT_SIZE))) {
-    rtapi_print_msg(RTAPI_MSG_ERR,
-      LCEC_MSG_PFX "ecrt_slave_config_create_sdo_request(0xA000:12) failed "
-      "for slave %s.%s\n", master->name, slave->name);
-    return -EIO;
+  /* --- PDO entry registration --- */
+  lcec_pdo_init(slave, 0x6000, 0x01, &hal_data->status_os, &hal_data->status_bp);
+  lcec_pdo_init(slave, 0x6000, 0x11, &hal_data->count_os,  NULL);
+  lcec_pdo_init(slave, 0x6000, 0x12, &hal_data->latch_os,  NULL);
+  lcec_pdo_init(slave, 0x7000, 0x01, &hal_data->ctrl_os,   &hal_data->ctrl_bp);
+  lcec_pdo_init(slave, 0x7000, 0x11, &hal_data->setval_os, NULL);
+
+  /* --- HAL pins --- */
+  if ((err = lcec_pin_newf_list(hal_data, slave_pins, LCEC_MODULE_NAME, master->name, slave->name)) != 0) {
+    return err;
   }
-  ecrt_sdo_request_timeout(hal_data->sdo_amp_err_cnt, 500);
+
+  /* hal_malloc() memory is not guaranteed zeroed */
+  *(hal_data->pos_scale)  = 1.0;
+  hal_data->old_scale     = 2.0;   /* force scale update in first read */
+  hal_data->scale         = 1.0;
+  hal_data->do_init          = 1;
+  hal_data->last_operational = 0;
+  hal_data->layout_checked   = 0;
+  hal_data->accum            = 0;
+  hal_data->last_raw         = 0;
+  hal_data->sdo_read_timer   = 0;
+  *(hal_data->velocity_tc)   = 0.01;
+  hal_data->vel_valid        = 0;
+  hal_data->vel_filt         = 0.0;
+  hal_data->vel_last_raw     = 0;
+  hal_data->latch_c_block    = 0;
+
+  /* --- ENC settings: always written, see file header --- */
+  lcec_el5021_write8(slave, OBJ_SET,    0x01, cfg_c_reset,    "enableCReset");
+  lcec_el5021_write8(slave, OBJ_SET,    0x0E, cfg_reversion,  "reversionOfRotation");
+  lcec_el5021_write8(slave, OBJ_SET_SC, 0x01, cfg_freq_error, "enableFrequencyError");
+  lcec_el5021_write8(slave, OBJ_SET_SC, 0x02, cfg_amp_error,  "enableAmplitudeError");
+  lcec_el5021_write8(slave, OBJ_SET_SC, 0x11, cfg_resolution, "analogResolution");
+
+  /* --- Diagnostic SDO requests A000:11 / A000:12 (error counters) --- */
+  for (i = 0; i < 2; i++) {
+    hal_data->sdo_err_cnt[i] = 0;
+    hal_data->sdo_backoff[i] = 0;
+    hal_data->sdo_quiet[i]   = 0;
+    if (!(hal_data->sdo_diag[i] = ecrt_slave_config_create_sdo_request(slave->config, OBJ_DIAG, 0x11 + i, 2))) {
+      rtapi_print_msg(RTAPI_MSG_ERR,
+        LCEC_MSG_PFX "ecrt_slave_config_create_sdo_request(0x%04X:%02X) failed for slave %s.%s\n",
+        OBJ_DIAG, 0x11 + i, master->name, slave->name);
+      return -EIO;
+    }
+    ecrt_sdo_request_timeout(hal_data->sdo_diag[i], 500);
+  }
 
   return 0;
 }
 
 /* ======================================================================
- * lcec_el5021_read()  –  EtherCAT cycle → HAL
+ * Read (EtherCAT -> HAL)
  * ====================================================================== */
 static void lcec_el5021_read(lcec_slave_t *slave, long period) {
-  lcec_master_t      *master   = slave->master;
+  lcec_master_t *master = slave->master;
   lcec_el5021_data_t *hal_data = (lcec_el5021_data_t *)slave->hal_data;
-  uint8_t            *pd       = master->process_data;
+  uint8_t *pd = master->process_data;
+  uint16_t status;
+  uint32_t raw, latch;
+  int32_t delta;
+  hal_u32_t *cnt_pins[2];
+  int i;
 
-  if (!slave->state.operational) return;
-
-  /* TxPDO 0x1A00: all entries (6001:04+05 embedded here) */
-  *hal_data->latch_c_valid    = EC_READ_BIT(pd + hal_data->latch_c_valid_os,    hal_data->latch_c_valid_bp);
-  *hal_data->set_counter_done = EC_READ_BIT(pd + hal_data->set_counter_done_os, hal_data->set_counter_done_bp);
-  *hal_data->status_input_c   = EC_READ_BIT(pd + hal_data->status_input_c_os,   hal_data->status_input_c_bp);
-  *hal_data->sync_error       = EC_READ_BIT(pd + hal_data->sync_error_os,       hal_data->sync_error_bp);
-  *hal_data->txpdo_state      = EC_READ_BIT(pd + hal_data->txpdo_state_os,      hal_data->txpdo_state_bp);
-  *hal_data->txpdo_toggle     = EC_READ_BIT(pd + hal_data->txpdo_toggle_os,     hal_data->txpdo_toggle_bp);
-  *hal_data->counter_value    = EC_READ_U32(pd + hal_data->counter_value_os);
-  *hal_data->latch_value      = EC_READ_U32(pd + hal_data->latch_value_os);
-
-  /* Derived signed, scaled position for direct use as FLOAT feedback.
-   * Reinterpret the unsigned counter as signed two's-complement so it can go
-   * negative below the home point; divide by pos_scale (counts per unit).
-   * A zero scale would divide by zero, so fall back to raw signed counts.    */
-  {
-    hal_s32_t signed_cnt = (hal_s32_t)(*hal_data->counter_value);
-    *hal_data->pos = (*hal_data->pos_scale != 0.0)
-                       ? ((double)signed_cnt / *hal_data->pos_scale)
-                       : (double)signed_cnt;
+  if (!slave->state.operational) {
+    hal_data->last_operational = 0;
+    hal_data->vel_valid = 0;
+    hal_data->latch_c_block = 0;
+    return;
   }
 
-  /* (6001:04 and 6001:05 registered above as part of 0x1A00) */
-  *hal_data->frequency_error  = EC_READ_BIT(pd + hal_data->frequency_error_os,  hal_data->frequency_error_bp);
-  *hal_data->amplitude_error  = EC_READ_BIT(pd + hal_data->amplitude_error_os,  hal_data->amplitude_error_bp);
+  /* One-time sanity check: status/control words must start at bit 0 */
+  if (!hal_data->layout_checked) {
+    hal_data->layout_checked = 1;
+    if (hal_data->status_bp != 0 || hal_data->ctrl_bp != 0) {
+      rtapi_print_msg(RTAPI_MSG_ERR,
+        LCEC_MSG_PFX "slave %s.%s: unexpected PDO layout (status bp=%u, ctrl bp=%u), check 'ethercat pdos'\n",
+        master->name, slave->name, hal_data->status_bp, hal_data->ctrl_bp);
+    }
+  }
 
-  /* Cyclic SDO reads for A000:11 / A000:12 – throttled to SDO_READ_INTERVAL.
-   * Both counters share the same timer so they fire in the same cycle.      */
+  /* Scale update, avoid division by zero */
+  if (*(hal_data->pos_scale) != hal_data->old_scale) {
+    if (*(hal_data->pos_scale) < 1e-20 && *(hal_data->pos_scale) > -1e-20) {
+      *(hal_data->pos_scale) = 1.0;
+    }
+    hal_data->old_scale = *(hal_data->pos_scale);
+    hal_data->scale = 1.0 / *(hal_data->pos_scale);
+  }
+
+  status = EC_READ_U16(&pd[hal_data->status_os]);
+  raw    = EC_READ_U32(&pd[hal_data->count_os]);
+  latch  = EC_READ_U32(&pd[hal_data->latch_os]);
+
+  /* Status bits */
+  *(hal_data->status_raw)       = status;
+  *(hal_data->latch_c_valid)    = (status & STS_LATCH_C_VALID)   ? 1 : 0;
+  *(hal_data->set_cnt_done)     = (status & STS_SET_CNT_DONE)    ? 1 : 0;
+  *(hal_data->input_c)          = (status & STS_INPUT_C)         ? 1 : 0;
+  *(hal_data->frequency_error)  = (status & STS_FREQ_ERROR)      ? 1 : 0;
+  *(hal_data->amplitude_error)  = (status & STS_AMP_ERROR)       ? 1 : 0;
+  /* The amplitude error is also raised when no encoder is connected, so it
+   * serves as the open circuit detection of this terminal. */
+  *(hal_data->open_circuit)     = *(hal_data->amplitude_error);
+  *(hal_data->sync_error)       = (status & STS_SYNC_ERROR)      ? 1 : 0;
+  *(hal_data->txpdo_state)      = (status & STS_TXPDO_STATE)     ? 1 : 0;
+  *(hal_data->txpdo_toggle)     = (status & STS_TXPDO_TOGGLE)    ? 1 : 0;
+  *(hal_data->error) = (status & (STS_FREQ_ERROR | STS_AMP_ERROR | STS_TXPDO_STATE | STS_SYNC_ERROR)) ? 1 : 0;
+
+  *(hal_data->raw_count) = (hal_s32_t)raw;
+
+  /* Signed velocity from the hardware counter delta, first-order low-pass.
+   * Uses its own reference so index latch / enc-reset do not disturb it;
+   * the cycle in which a counter preset is acknowledged is skipped.       */
+  {
+    int jump = *(hal_data->set_raw_count) && (status & STS_SET_CNT_DONE);
+    if (hal_data->vel_valid && !jump && period > 0) {
+      double dt = (double)period * 1e-9;
+      double tc = *(hal_data->velocity_tc);
+      double v  = (double)(int32_t)(raw - hal_data->vel_last_raw) * hal_data->scale / dt;
+      if (tc < 0.0) tc = 0.0;
+      hal_data->vel_filt += (v - hal_data->vel_filt) * dt / (tc + dt);
+    }
+    hal_data->vel_last_raw = raw;
+    hal_data->vel_valid    = 1;
+    *(hal_data->velocity)  = hal_data->vel_filt;
+  }
+
+  /* (Re)start: take current counter as reference without moving enc-count */
+  if (!hal_data->last_operational) {
+    hal_data->last_raw = raw;
+  }
+  hal_data->last_operational = 1;
+
+  /* Initialization / reset: enc-count = 0 */
+  if (hal_data->do_init || *(hal_data->reset)) {
+    hal_data->do_init  = 0;
+    hal_data->last_raw = raw;
+    hal_data->accum    = 0;
+  }
+
+  /* Counter preset acknowledged: counter jumped to set value, keep enc-count continuous */
+  if (*(hal_data->set_raw_count) && (status & STS_SET_CNT_DONE)) {
+    hal_data->last_raw = raw;
+    *(hal_data->set_raw_count) = 0;
+  }
+
+  /* Release latch block once the terminal has cleared "latch valid" */
+  if (hal_data->latch_c_block && !(status & STS_LATCH_C_VALID)) hal_data->latch_c_block = 0;
+
+  /* Index: enc-count = 0 at the latched position */
+  if (*(hal_data->ena_latch_c) && !hal_data->latch_c_block && (status & STS_LATCH_C_VALID)) {
+    *(hal_data->raw_latch) = (hal_s32_t)latch;
+    hal_data->last_raw = latch;
+    hal_data->accum    = 0;
+    *(hal_data->ena_latch_c) = 0;
+    hal_data->latch_c_block  = 1;
+  }
+
+  /* Wrap-safe delta of the 32-bit counter, accumulated in 64 bit */
+  delta = (int32_t)(raw - hal_data->last_raw);
+  hal_data->last_raw = raw;
+  hal_data->accum += delta;
+
+  *(hal_data->count) = (hal_s32_t)hal_data->accum;
+  *(hal_data->pos)   = (double)hal_data->accum * hal_data->scale;
+
+  /* Diagnostic SDO reads, throttled */
   if (++hal_data->sdo_read_timer >= SDO_READ_INTERVAL) {
     hal_data->sdo_read_timer = 0;
-
-    /* A000:11  frequency error counter */
-    switch (ecrt_sdo_request_state(hal_data->sdo_freq_err_cnt)) {
-      case EC_REQUEST_UNUSED:
-      case EC_REQUEST_SUCCESS:
-        if (ecrt_sdo_request_state(hal_data->sdo_freq_err_cnt) == EC_REQUEST_SUCCESS)
-          *hal_data->frequency_error_cnt =
-            (hal_u32_t)EC_READ_U16(ecrt_sdo_request_data(hal_data->sdo_freq_err_cnt));
-        ecrt_sdo_request_read(hal_data->sdo_freq_err_cnt);
-        break;
-      case EC_REQUEST_BUSY:
-        break;
-      case EC_REQUEST_ERROR:
-        rtapi_print_msg(RTAPI_MSG_WARN,
-          LCEC_MSG_PFX "SDO read failed on 0xA000:11 for slave %s.%s – retrying\n",
-          master->name, slave->name);
-        ecrt_sdo_request_read(hal_data->sdo_freq_err_cnt);
-        break;
-    }
-
-    /* A000:12  amplitude error counter */
-    switch (ecrt_sdo_request_state(hal_data->sdo_amp_err_cnt)) {
-      case EC_REQUEST_UNUSED:
-      case EC_REQUEST_SUCCESS:
-        if (ecrt_sdo_request_state(hal_data->sdo_amp_err_cnt) == EC_REQUEST_SUCCESS)
-          *hal_data->amplitude_error_cnt =
-            (hal_u32_t)EC_READ_U16(ecrt_sdo_request_data(hal_data->sdo_amp_err_cnt));
-        ecrt_sdo_request_read(hal_data->sdo_amp_err_cnt);
-        break;
-      case EC_REQUEST_BUSY:
-        break;
-      case EC_REQUEST_ERROR:
-        rtapi_print_msg(RTAPI_MSG_WARN,
-          LCEC_MSG_PFX "SDO read failed on 0xA000:12 for slave %s.%s – retrying\n",
-          master->name, slave->name);
-        ecrt_sdo_request_read(hal_data->sdo_amp_err_cnt);
-        break;
+    cnt_pins[0] = hal_data->frequency_error_cnt;
+    cnt_pins[1] = hal_data->amplitude_error_cnt;
+    for (i = 0; i < 2; i++) {
+      if (hal_data->sdo_backoff[i]) {
+        hal_data->sdo_backoff[i]--;
+        continue;
+      }
+      hal_data->sdo_backoff[i] = lcec_el5021_poll_sdo(slave, hal_data->sdo_diag[i], cnt_pins[i],
+                                        (uint8_t)(0x11 + i), &hal_data->sdo_err_cnt[i],
+                                        &hal_data->sdo_quiet[i]);
     }
   }
 }
 
 /* ======================================================================
- * lcec_el5021_write()  –  HAL → EtherCAT cycle
+ * Write (HAL -> EtherCAT)
  * ====================================================================== */
 static void lcec_el5021_write(lcec_slave_t *slave, long period) {
   lcec_el5021_data_t *hal_data = (lcec_el5021_data_t *)slave->hal_data;
-  uint8_t            *pd       = slave->master->process_data;
+  uint8_t *pd = slave->master->process_data;
+  uint16_t ctrl = 0;
 
   if (!slave->state.operational) return;
 
-  /* RxPDO 0x1600: 7000:xx */
-  EC_WRITE_BIT(pd + hal_data->enable_latch_c_os, hal_data->enable_latch_c_bp,
-    *hal_data->enable_latch_c ? 1 : 0);
-  EC_WRITE_BIT(pd + hal_data->set_counter_os, hal_data->set_counter_bp,
-    *hal_data->set_counter ? 1 : 0);
-  EC_WRITE_U32(pd + hal_data->set_counter_value_os, *hal_data->set_counter_value);
+  if (*(hal_data->ena_latch_c) && !hal_data->latch_c_block) ctrl |= CTRL_ENA_LATCH_C;
+  if (*(hal_data->set_raw_count))                           ctrl |= CTRL_SET_COUNTER;
+
+  /* Bits 1 and 3..15 are gap bits in 0x1600 and are written as zero */
+  EC_WRITE_U16(&pd[hal_data->ctrl_os], ctrl);
+  EC_WRITE_S32(&pd[hal_data->setval_os], *(hal_data->set_raw_count_val));
 }
